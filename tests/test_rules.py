@@ -80,13 +80,47 @@ arrays = {0: np.full((2, H), 0.5), 1: np.ones((1, H)), 2: np.full((2, H), 0.5)}
 r = Game(copy.deepcopy(base), arrays=arrays).check()
 check("baseline toy game: gains 0.125 / 0.125", np.allclose(r["gain_chips"], [0.125, 0.125], atol=1e-15))
 
-# bug 1: player numbers outside 0..k-1
+# player numbers outside 0..k-1
 for p in (-1, 2, 7, True, 0.0, "0"):
     d = copy.deepcopy(base)
     d["tree"]["player"] = p
     check(f"player {p!r} refused", refused(d, arrays))
 
-# bug 4: non-finite numbers
+# malformed games
+for label, change in (("no stack", lambda d: d["game"].pop("stack")),
+                      ("one stack for two players", lambda d: d["game"].update(stacks=[1.0])),
+                      ("stack and stacks both", lambda d: d["game"].update(stacks=[1.0, 1.0])),
+                      ("a bet with no amount", lambda d: d["tree"]["actions"].__setitem__(1, "bet")),
+                      ("an empty action", lambda d: d["tree"]["actions"].__setitem__(1, "")),
+                      ("a bet of 'abc'", lambda d: d["tree"]["actions"].__setitem__(1, "bet abc")),
+                      ("a board of 3 and a half cards", lambda d: d["game"].update(board="2c3d7h9")),
+                      ("a pot of 0", lambda d: d["game"].update(pot=0.0)),
+                      ("a range token with two weights", lambda d: d["game"]["ranges"].__setitem__(1, "KsKh:0.5:9"))):
+    d = copy.deepcopy(base)
+    change(d)
+    check(f"{label} refused", refused(d, arrays))
+
+# turn order
+d = copy.deepcopy(base)
+d["tree"]["player"] = 1
+d["tree"]["children"][0]["player"] = 0
+d["tree"]["children"][1]["player"] = 0
+check("player 1 acting first refused", refused(d, arrays))
+d = copy.deepcopy(base)
+d["tree"]["children"][1]["player"] = 0
+check("player 0 acting twice in a row refused", refused(d, arrays))
+three = {"format": "opencheck/1", "game": {"players": 3, "board": "2c 3d 7h 9s Jc", "pot": 3.0, "stack": 2.0,
+         "ranges": ["AdAc", "KsKh", "QsQh"]},
+         "tree": {"player": 0, "actions": ["bet 1"], "children": [{"player": 1, "actions": ["call"], "children": [
+             {"player": 2, "actions": ["call"], "children": [E]}]}]}}
+a3 = {i: np.ones((1, 3)) for i in range(3)}
+check("3 players in turn: accepted", not refused(copy.deepcopy(three), a3))
+d = copy.deepcopy(three)
+d["tree"]["children"][0]["player"] = 2
+d["tree"]["children"][0]["children"][0]["player"] = 1
+check("3 players, player 2 answering before player 1 refused", refused(d, a3))
+
+# non-finite numbers
 for label, val in (("NaN", np.nan), ("inf", np.inf)):
     a = {i: x.copy() for i, x in arrays.items()}
     a[0][:, 0] = val
@@ -107,7 +141,7 @@ d = copy.deepcopy(base)
 d["tree"]["actions"][1] = "bet nan"
 check("bet nan refused", refused(d, arrays))
 
-# bug 5: no possible deal, exactly and with inclusion-exclusion rounding noise
+# no possible deal, exactly and with inclusion-exclusion rounding noise
 d = copy.deepcopy(base)
 d["game"]["ranges"] = ["KsKh", "KsKh"]
 check("no possible deal (both hold KsKh) refused", refused(d, {0: np.full((2, 1), .5), 1: np.ones((1, 1)), 2: np.full((2, 1), .5)}))

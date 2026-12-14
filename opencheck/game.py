@@ -28,7 +28,10 @@ class Node:
 
 
 def _num(x):
-    v = float(x)
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        raise FormatError(f"not a number: {x!r}")
     if not np.isfinite(v):
         raise FormatError(f"not a finite number: {x!r}")
     return v
@@ -44,16 +47,24 @@ class Game:
         self.k = k = int(g["players"])
         if not 2 <= k <= 6:
             raise FormatError("2 to 6 players")
-        self.board = parse_cards(g["board"])
+        try:
+            self.board = parse_cards(g["board"])
+        except ValueError as e:
+            raise FormatError(f"board: {e}")
         if len(self.board) not in (3, 4, 5) or len(set(self.board)) != len(self.board):
             raise FormatError("board: 3, 4 or 5 different cards")
         self.pot = _num(g["pot"])
+        if self.pot <= 0:
+            raise FormatError("pot must be more than 0")
         self.dead = _num(g.get("dead", 0.0))
         self.contrib0 = np.array([_num(x) for x in g["contrib"]]) if "contrib" in g else np.full(k, (self.pot - self.dead) / k)
         if len(self.contrib0) != k or abs(self.contrib0.sum() + self.dead - self.pot) > EPS * max(1, self.pot):
             raise FormatError("contrib + dead must add up to pot")
-        st = g.get("stacks", g.get("stack"))
-        self.stacks = np.array([_num(x) for x in st]) if isinstance(st, (list, tuple)) else np.full(k, _num(st))
+        if ("stack" in g) == ("stacks" in g):
+            raise FormatError("give stack (the same for everyone) or stacks (one per player)")
+        self.stacks = np.array([_num(x) for x in g["stacks"]]) if "stacks" in g else np.full(k, _num(g["stack"]))
+        if len(self.stacks) != k:
+            raise FormatError("stacks: one per player")
         self.bb = _num(g.get("bb", 1.0))
         if len(g["ranges"]) != k:
             raise FormatError("one range per player")
@@ -86,7 +97,7 @@ class Game:
     def _build(self, tree):
         k = self.k
         state = dict(active=[True] * k, street=[0.0] * k, total=list(self.contrib0), acted=[False] * k,
-                     nboard=len(self.board), ndeal=0)
+                     nboard=len(self.board), ndeal=0, last=-1)
         return self._node(tree, state, "root")
 
     def _closed(self, s):
@@ -101,6 +112,14 @@ class Game:
             if not s["acted"][q] or s["street"][q] < cur - EPS:
                 return False
         return True
+
+    def _to_act(self, s):
+        """the next player after the last one to act who is still in, has chips, and hasn't matched the bet"""
+        cur = max(s["street"][q] for q in range(self.k) if s["active"][q])
+        for i in range(1, self.k + 1):
+            q = (s["last"] + i) % self.k
+            if s["active"][q] and not self._allin(s, q) and (not s["acted"][q] or s["street"][q] < cur - EPS):
+                return q
 
     def _allin(self, s, q):
         return s["total"][q] - self.contrib0[q] >= self.stacks[q] - EPS
@@ -118,6 +137,8 @@ class Game:
                 raise FormatError(f"{path}: betting is over here, but the tree has player {p} acting")
             if not s["active"][p] or self._allin(s, p):
                 raise FormatError(f"{path}: player {p} can't act (folded or all-in)")
+            if p != self._to_act(s):
+                raise FormatError(f"{path}: player {p} acts, but it's player {self._to_act(s)}'s turn")
             acts, kids = t["actions"], t["children"]
             if len(acts) != len(kids) or len(acts) < 1:
                 raise FormatError(f"{path}: one child per action")
@@ -129,7 +150,7 @@ class Game:
             cap = s["street"][p] + behind
             for a, child in zip(acts, kids):
                 parts = a.split()
-                kind = parts[0].lower()
+                kind = parts[0].lower() if parts else ""
                 s2 = {key: (list(v) if isinstance(v, list) else v) for key, v in s.items()}
                 facing = cur > s["street"][p] + EPS
                 if kind == "fold":
@@ -145,6 +166,8 @@ class Game:
                     to = min(cur, cap)
                     s2["total"][p] += to - s["street"][p]; s2["street"][p] = to
                 elif kind in ("bet", "raise", "allin"):
+                    if len(parts) != (1 if kind == "allin" else 2):
+                        raise FormatError(f"{path}: {a!r} should be like 'bet 7.5', 'raise 20' or 'allin'")
                     to = cap if kind == "allin" else _num(parts[1])
                     if to > cap + EPS:
                         raise FormatError(f"{path}: {a} is more than player {p}'s stack")
@@ -156,6 +179,7 @@ class Game:
                 else:
                     raise FormatError(f"{path}: unknown action {a!r}")
                 s2["acted"][p] = True
+                s2["last"] = p
                 n.acts.append(a)
                 n.kids.append(self._node(child, s2, f"{path}/{a}"))
             return n
@@ -169,6 +193,7 @@ class Game:
             s2 = {key: (list(v) if isinstance(v, list) else v) for key, v in s.items()}
             s2["street"] = [0.0] * self.k
             s2["acted"] = [False] * self.k
+            s2["last"] = -1
             s2["nboard"] += 1
             s2["ndeal"] += 1
             n.kind = "deal"

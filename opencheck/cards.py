@@ -149,8 +149,16 @@ def expand_token(tok):
     return sorted(out)
 
 
+def _weighted(part):
+    """'AKs' -> ('AKs', 1.0), 'AKs:0.5' -> ('AKs', 0.5)"""
+    bits = part.split(":")
+    if len(bits) > 2:
+        raise ValueError(f"not a range token: {part!r}")
+    return bits[0], float(bits[1]) if len(bits) == 2 else 1.0
+
+
 def parse_range(spec):
-    """A range as a length-1326 float64 array of weights in [0, 1].
+    """A range as a length-1326 float64 array of weights, 0 or more.
 
     spec: a list of 1,326 numbers; or a dict {combo or class: weight} ('AsKs': 1, 'AKo': 0.5, 'QQ': 1);
     or a string like 'AA,KK:0.5,AKs,AsKd:0.25,TT+,A2s-A5s' (PioSolver / TexasSolver style)."""
@@ -158,8 +166,7 @@ def parse_range(spec):
     if isinstance(spec, (list, tuple, np.ndarray)) and len(spec) == NCOMBO:
         w = np.asarray(spec, dtype=np.float64).copy()
     else:
-        items = spec.items() if isinstance(spec, dict) else (
-            (p.split(":")[0], float(p.split(":")[1]) if ":" in p else 1.0) for p in spec.split(",") if p.strip())
+        items = spec.items() if isinstance(spec, dict) else [_weighted(p) for p in spec.split(",") if p.strip()]
         for key, val in items:
             for i in expand_token(key):
                 w[i] = float(val)
