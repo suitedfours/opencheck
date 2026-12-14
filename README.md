@@ -125,9 +125,9 @@ One JSON document:
   `claimed_br`), printed next to the checker's.
 
 The checker rebuilds the chips from the action strings and refuses a tree with impossible betting, like a check
-facing a bet, a bet bigger than the stack or a showdown before the river. It also refuses player numbers that
-don't exist, NaN or infinite values, and spots where no deal is possible. Strategy rows that don't add up to 1
-are rescaled, and the output says by how much.
+facing a bet, a bet bigger than the stack, a player acting out of turn or a showdown before the river. It also
+refuses player numbers that don't exist, NaN or infinite values, and spots where no deal is possible. Strategy
+rows that don't add up to 1 are rescaled, and the output says by how much.
 
 ## Check a Suited Fours spot
 
