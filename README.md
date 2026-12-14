@@ -61,8 +61,9 @@ More options:
   hand, -1 where no runout goes.
 - `--exact` also works the answer out in exact fractions and prints the difference. It's for small spots only.
 
-The tests check the hand evaluator against every 5-card hand, the showdown math against brute force, the float64
-result against exact fractions, the suit shortcuts against walking every runout, and that bad files are refused:
+The tests check the hand evaluator against every 5-card hand, the showdown math and a preflop all-in against brute
+force, the float64 result against exact fractions, the suit shortcuts against walking every runout, and that bad
+files are refused:
 
 ```sh
 for t in tests/test_*.py; do python3 $t; done
@@ -71,7 +72,7 @@ for t in tests/test_*.py; do python3 $t; done
 ## What it handles
 
 - 2 to 6 players.
-- Spots that start at the beginning of the flop, turn or river. No preflop.
+- Spots that start preflop or at the beginning of the flop, turn or river.
 - Dead money, like blinds from players who folded. No rake.
 - Side pots: players who are all-in for different amounts.
 - With 3 or more players, it lists hand combinations explicitly and refuses a spot that needs more than 30
@@ -85,6 +86,7 @@ How long it takes, single-threaded:
 | heads-up flop, small bet menu (68 decision nodes) | 10 to 17 s |
 | 3- and 4-player rivers | 7 to 92 s |
 | 6-player river, 68 to 82 hands, check or all-in | 6 to 7 min |
+| heads-up preflop push or fold, 550 hands | 83 s |
 
 When the ranges and the strategy don't change if you swap suits that the board doesn't tell apart, runouts that
 are the same up to those swaps are walked once. Monotone flops gain the most. The checker tests this entry by
@@ -115,24 +117,28 @@ One JSON document:
 }
 ```
 
-- **board**: 3, 4 or 5 cards, written rank then suit (`As`, `Td`; suits `c d h s`).
+- **board**: none (`""`) for a preflop spot, or 3, 4 or 5 cards, written rank then suit (`As`, `Td`; suits
+  `c d h s`).
 - **pot**: chips in the middle when the spot starts. **contrib**: what each player has put in so far (default:
-  an equal share). **dead**: chips from players no longer in the hand.
+  an equal share). Preflop, that's the blinds. **dead**: chips from players no longer in the hand.
 - **stack**, or **stacks** with one per player: chips behind.
-- **ranges**: one per player, in acting order. Player 0 acts first on every street. Each range is a string like
-  `AA,KK:0.5,AKs,AsKd:0.25`, a dict of hands and classes, or a list of 1,326 weights. Shorthand like `TT+`,
-  `22-55`, `ATs+` and `A2s-A5s` works, and anything it can't read is refused. In the 1,326 list, combo i is the
-  i-th pair of cards (a, b) with a < b, where card = rank * 4 + suit, rank 0 is a deuce and suits go c, d, h, s.
+- **ranges**: one per player, in acting order. Player 0 acts first on every street; in a spot that starts
+  preflop, player 0 acts first preflop and the small blind (player 1 heads-up, player k-2 with k players) acts
+  first after that. Each range is a string like `AA,KK:0.5,AKs,AsKd:0.25`, a dict of hands and classes, or a list
+  of 1,326 weights. Shorthand like `TT+`, `22-55`, `ATs+` and `A2s-A5s` works, and anything it can't read is
+  refused. In the 1,326 list, combo i is the i-th pair of cards (a, b) with a < b, where card = rank * 4 + suit,
+  rank 0 is a deuce and suits go c, d, h, s.
 - **hands**: combo ids, the column order of every strategy array. Default: every combo some range holds that
   isn't blocked by the board, in id order.
 - **tree**: three kinds of node.
   - `{"player": p, "actions": [...], "children": [...]}`. Actions are `fold`, `check`, `call`, `bet X`,
     `raise X` or `allin`, where X is the player's total chips in on this street after the action.
-  - `{"deal": child}`: the next board card. The subtree is the same for every card.
+  - `{"deal": child}`: the next board card. The subtree is the same for every card. Deals in a row with no
+    decision between, like a flop, put their cards out together.
   - `{"end": true}`: a fold or a showdown. The checker works out which and pays it, side pots included.
 - **strategy**: one entry per decision node, numbered in preorder (a deal's child counted once). Each is an
   `[actions][hands]` array of probabilities. A node after k dealt cards is shaped `[52]*k + [actions, hands]`,
-  indexed by the dealt cards. Big strategies can go in
+  indexed by the dealt cards; cards dealt together are indexed in increasing order. Big strategies can go in
   `strategy_file`: an `.npz` next to the JSON holding the same arrays as `s<node>`. Rows are normalized, and a
   hand whose row sums to 0 plays every action equally.
 - **solver** (optional): the solver's own numbers (`claimed_gain_pct_pot` per player, `claimed_mean_pct_pot` or
