@@ -1,18 +1,23 @@
 """The frozen benchmark sets (bench/sets/*.json).
 
-  python -m opencheck.bench bench/sets/gtow-3w-jj8.json                 # list spots and tree sizes
-  python -m opencheck.bench bench/sets/gtow-3w-jj8.json jj8-river OUT   # write that spot's game + tree
+  python -m opencheck.bench SET                          list the spots and tree sizes
+  python -m opencheck.bench SET SPOT OUT.json            write that spot for a solver to fill in
+  python -m opencheck.bench SET --solver NAME [--spots A,B] [--csv OUT] [--json OUT]
+                                                         solve each spot with an adapter and check it
 
 A written spot is an opencheck/1 document without the strategy: a solver fills in "strategy" (or
 "strategy_file") for the decision nodes, numbered in preorder, and the checker measures it.
 """
-import json, sys
+import argparse, csv, json, time
 
+from .adapters import get
+from .game import Game
 from .tree import build, count
 
 
 def spots(path):
-    return json.load(open(path))["spots"]
+    with open(path) as f:
+        return json.load(f)["spots"]
 
 
 def skeleton(spot):
@@ -20,17 +25,61 @@ def skeleton(spot):
             "tree": build(spot["game"], spot["menu"])}
 
 
-def main(argv):
-    path = argv[0]
-    if len(argv) == 1:
-        for s in spots(path):
+def run(path, solver, names=None, out_csv="", out_json=""):
+    adapter, rows = get(solver), []
+    for s in spots(path):
+        if names and s["name"] not in names:
+            continue
+        t0 = time.perf_counter()
+        doc, arrays = adapter.solve(skeleton(s))
+        t1 = time.perf_counter()
+        r = Game(doc, arrays=arrays).check()
+        rows.append({"spot": s["name"], "players": r["players"], "decision_nodes": r["decision_nodes"],
+                     "hands": r["hands"], "max_pct_pot": r["max_pct_pot"], "mean_pct_pot": r["mean_pct_pot"],
+                     "solve_seconds": round(t1 - t0, 3), "check_seconds": round(time.perf_counter() - t1, 3)})
+        x = rows[-1]
+        print(f"{x['spot']:<28} {x['players']}p {x['max_pct_pot']:>11.5f} {x['mean_pct_pot']:>11.5f} "
+              f"{x['solve_seconds']:>8.1f} s {x['check_seconds']:>8.1f} s", flush=True)
+    if out_csv and rows:
+        with open(out_csv, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    if out_json:
+        with open(out_json, "w") as f:
+            json.dump({"set": path, "solver": solver, "spots": rows}, f, indent=1)
+    return rows
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="opencheck.bench")
+    ap.add_argument("set")
+    ap.add_argument("spot", nargs="?")
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--solver", help="adapter that solves each spot")
+    ap.add_argument("--spots", default="", help="comma-separated spot names (default: all)")
+    ap.add_argument("--csv", default="")
+    ap.add_argument("--json", default="")
+    a = ap.parse_args(argv)
+    names = {s["name"] for s in spots(a.set)}
+    wanted = set(filter(None, a.spots.split(","))) | ({a.spot} if a.spot else set())
+    if wanted - names:
+        ap.error(f"no spot named {', '.join(sorted(wanted - names))} in {a.set}")
+    if a.solver:
+        print(f"{'spot':<28} {'':>2} {'max % pot':>11} {'mean % pot':>11} {'solve':>10} {'check':>10}")
+        run(a.set, a.solver, wanted, a.csv, a.json)
+    elif a.spot:
+        if not a.out:
+            ap.error("say where to write the spot")
+        s = next(x for x in spots(a.set) if x["name"] == a.spot)
+        with open(a.out, "w") as f:
+            json.dump(skeleton(s), f, separators=(",", ":"))
+    else:
+        for s in spots(a.set):
             d, t = count(build(s["game"], s["menu"]))
             g = s["game"]
             print(f"{s['name']:<28} {g['players']}p  {g['board']:<12} pot {g['pot']:<6g} {d:>7} decisions {t:>7} terminals")
-        return
-    s = next(x for x in spots(path) if x["name"] == argv[1])
-    json.dump(skeleton(s), open(argv[2], "w"), separators=(",", ":"))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main()

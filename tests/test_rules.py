@@ -134,6 +134,15 @@ d["game"]["contrib"] = [0.75, 0.25]
 d["tree"] = {"player": 0, "actions": ["check"], "children": [{"player": 1, "actions": ["check"], "children": [E]}]}
 check("showdown with fewer chips in and not all-in refused", refused(d, {0: np.ones((1, H)), 1: np.ones((1, H))}))
 
+# the JSON Schema
+for label, change in (("players as a string", lambda d: d["game"].update(players="2")),
+                      ("missing tree", lambda d: d.pop("tree")),
+                      ("a node that is neither a decision, a deal nor an end", lambda d: d["tree"]["children"].__setitem__(0, {"x": 1})),
+                      ("a 1,325-weight range", lambda d: d["game"]["ranges"].__setitem__(0, [0.0] * 1325))):
+    d = copy.deepcopy(base)
+    change(d)
+    check(f"schema: {label} refused", refused(d, arrays))
+
 # non-finite numbers
 for label, val in (("NaN", np.nan), ("inf", np.inf)):
     a = {i: x.copy() for i, x in arrays.items()}

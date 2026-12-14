@@ -5,13 +5,11 @@ matches the largest street amount, capped by the stack; bets and raises name the
 checked against the rules (who may fold, check, call, bet; when a street must end), and terminal payoffs come from
 the pot this module builds, not from anything in the file. All arithmetic is float64.
 """
-import json
-import os
-
 import numpy as np
 
 from .cards import COMBOS, NCOMBO, HandList, cards as parse_cards, parse_range
 from .runouts import Symmetry
+from .schema import errors as schema_errors
 from .showdown import Payout
 
 EPS = 1e-9
@@ -49,11 +47,16 @@ def _num(x):
 
 
 class Game:
-    def __init__(self, doc, base_dir=".", arrays=None):
-        """arrays: {node id: strategy array}, in place of the document's strategy (for callers holding big
-        strategies in memory)"""
-        if doc.get("format") != "opencheck/1":
-            raise FormatError("format must be 'opencheck/1'")
+    def __init__(self, doc, arrays=None, strategies=True):
+        """arrays: {node id: strategy array}, in place of the document's strategy (big strategies, or the
+        strategy_file an adapter has read). strategies=False reads only the game and tree (for adapters that
+        need the hand list and decision nodes)."""
+        try:
+            problem = schema_errors(doc)
+        except RecursionError:
+            raise FormatError("the tree is nested too deeply")
+        if problem:
+            raise FormatError(problem)
         g = doc["game"]
         self.k = k = int(g["players"])
         if not 2 <= k <= 6:
@@ -102,7 +105,9 @@ class Game:
         self.ndec = self.nend = self.ndeal = 0
         self.pot_max = self.pot
         self.root = self._build(doc["tree"])
-        self._load_strategy(doc, base_dir, arrays)
+        if not strategies:
+            return
+        self._load_strategy(doc, arrays)
         self.symmetry = Symmetry.find(self) if self.ndeal else Symmetry.trivial(self.H)
 
     # ---- tree, rebuilt and checked against the rules ----
@@ -238,12 +243,11 @@ class Game:
         return n
 
     # ---- strategies ----
-    def _load_strategy(self, doc, base_dir, arrays=None):
+    def _load_strategy(self, doc, arrays=None):
         if arrays is not None:
             src = arrays
         elif "strategy_file" in doc:
-            z = np.load(os.path.join(base_dir, doc["strategy_file"]), allow_pickle=False)
-            src = {int(key[1:]): z[key] for key in z.files if key.startswith("s")}
+            raise FormatError("strategy_file is read by opencheck.game.load, which knows the file's folder")
         else:
             src = {int(key): np.asarray(v, dtype=np.float64) for key, v in doc["strategy"].items()}
         self.strat = {}
@@ -290,7 +294,7 @@ class Game:
         return measure(self, best_response)
 
 
-def load(path):
-    with open(path) as f:
-        doc = json.load(f)
-    return Game(doc, os.path.dirname(os.path.abspath(path))), doc
+def load(path, adapter="opencheck"):
+    from .adapters import get
+    doc, arrays = get(adapter).load(path)
+    return Game(doc, arrays=arrays), doc

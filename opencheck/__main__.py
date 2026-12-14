@@ -1,4 +1,4 @@
-"""python -m opencheck FILE [FILE ...] [--json OUT] [--csv OUT] [--best-response OUT.npz] [--exact]
+"""python -m opencheck FILE [FILE ...] [--json OUT] [--csv OUT] [--best-response OUT.npz] [--exact] [--from ADAPTER]
 
 One file: each player's exact best-response gain against the others' strategies in chips, % of the starting pot
 and big blinds, the largest and the mean over players (GTO Wizard's "Nash distance" is the mean), and where the
@@ -45,7 +45,7 @@ def spot_key(doc):
 
 def run(path, args):
     t0 = time.perf_counter()
-    g, doc = load(path)
+    g, doc = load(path, args.adapter)
     r = g.check(best_response=bool(args.best_response))
     best = r.pop("_best", None)
     if args.exact:
@@ -116,6 +116,7 @@ def main(argv=None):
     ap.add_argument("--best-response", default="", metavar="OUT.npz",
                     help="save each player's best response: s<node> = best action per runout and hand (-1: unreached)")
     ap.add_argument("--exact", action="store_true", help="also compute in exact rationals (small spots only)")
+    ap.add_argument("--from", dest="adapter", default="opencheck", help="read the files with this adapter")
     a = ap.parse_args(argv)
     if a.best_response and len(a.files) > 1:
         ap.error("--best-response takes one file")
