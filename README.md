@@ -117,6 +117,8 @@ One JSON document:
 }
 ```
 
+`opencheck/schema/opencheck-1.json` is the JSON Schema for it, and the checker validates every file against it.
+
 - **board**: none (`""`) for a preflop spot, or 3, 4 or 5 cards, written rank then suit (`As`, `Td`; suits
   `c d h s`).
 - **pot**: chips in the middle when the spot starts. **contrib**: what each player has put in so far (default:
@@ -163,15 +165,24 @@ ran it with.
 
 ## Check another solver
 
+An adapter turns a solver's output into the format above. It's any Python object with a `name` and
+`load(path) -> (document, strategy arrays or None)`, plus `solve(spot) -> (document, arrays)` if it can solve a
+spot. Read a file through one with `--from`:
+
+```sh
+python3 -m opencheck out.json --from mysolver
+python3 -m opencheck out.json --from path/to/adapter.py:MySolver
+```
+
+A solver can ship its adapter in its own package and register it under the `opencheck.adapters` entry point
+group. `examples/uniform_adapter.py` is the smallest one: a "solver" that plays every action equally often.
+
 `adapters/texassolver.py` runs [TexasSolver](https://github.com/bupticybee/TexasSolver)'s console build on a
 heads-up river and converts its output:
 
 ```sh
 python3 adapters/texassolver.py SPOT.json OUT.json --iters 1000 --bin console_solver --res resources/
 ```
-
-For any other solver, write its strategy in the format above. The tree can come from the solver's own output
-(the checker validates it) or from one of the benchmark spots below.
 
 ## Benchmark spots
 
@@ -182,7 +193,10 @@ file says what it copies and what we picked. Ranges come from the Suited Fours a
 ```sh
 python3 -m opencheck.bench bench/sets/gtow-3w-jj8.json                       # list the spots and tree sizes
 python3 -m opencheck.bench bench/sets/gtow-3w-jj8.json jj8-river spot.json   # write one spot for a solver to fill in
+python3 -m opencheck.bench bench/sets/gtow-3w-jj8.json --solver examples/uniform_adapter.py:Uniform --csv out.csv
 ```
+
+The last one solves every spot in the set with an adapter, checks each, and writes one table.
 
 GTO Wizard quotes flop numbers with only the flop strategy held fixed and the turn and river re-solved. That
 takes a solver, so opencheck doesn't do it: its gains always hold every street to the file's strategy.
