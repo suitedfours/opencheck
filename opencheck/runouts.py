@@ -36,6 +36,35 @@ class Symmetry:
     def __len__(self):
         return len(self.cmaps)
 
+    @classmethod
+    def find(cls, game):
+        """suit permutations that fix the board and leave the ranges, the hand list and every strategy unchanged"""
+        board, H = sorted(game.board), game.H
+        cmaps, hmaps = [SUIT_PERMS[0]], [np.arange(H)]
+        nodes = list(game.decisions())
+        for cm in SUIT_PERMS[1:]:
+            if sorted(cm[game.board]) != board:
+                continue
+            hm = hand_map(cm, game.hands)
+            if hm is None or not (game.r0[:, hm] == game.r0).all():
+                continue
+            if all(_invariant(game.strat[n.id], n.depth, game.board, cm, hm) for n in nodes):
+                cmaps.append(cm)
+                hmaps.append(hm)
+        return cls(cmaps, hmaps)
+
+
+def _invariant(a, depth, board, cm, hm):
+    """a [52]*depth + [A, H] equals itself with the cards mapped by cm and the hands by hm, on every real runout"""
+    if depth == 0:
+        return bool((a[:, hm] == a).all())
+    free = np.setdiff1d(np.arange(52), board)
+    seqs = np.array(list(itertools.permutations(free, depth)))
+    for chunk in np.array_split(seqs, max(1, len(seqs) // 256)):
+        if not (a[tuple(cm[chunk].T)][..., hm] == a[tuple(chunk.T)]).all():
+            return False
+    return True
+
 
 class Runouts:
     """rows of dealt-card sequences after the same number of deals"""
@@ -100,6 +129,7 @@ class Deal:
         mrow, mperm = np.array(members).T
         self.starts = np.searchsorted(self.parent[mrow], np.arange(N))
         self.mrow = mrow
+        self.size = np.bincount(mrow, minlength=len(dealt))   # runouts each child row stands for
         self.trivial = len(sym) == 1
         if not self.trivial:
             inv = np.stack([np.argsort(h) for h in sym.hmaps])

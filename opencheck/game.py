@@ -5,16 +5,14 @@ matches the largest street amount, capped by the stack; bets and raises name the
 checked against the rules (who may fold, check, call, bet; when a street must end), and terminal payoffs come from
 the pot this module builds, not from anything in the file. All arithmetic is float64.
 """
-import itertools
 import json
 import os
 
 import numpy as np
 
 from .cards import COMBOS, NCOMBO, HandList, cards as parse_cards, parse_range
-from .runouts import SUIT_PERMS, Symmetry, hand_map
+from .runouts import Symmetry
 from .showdown import Payout
-from .walk import Walk
 
 EPS = 1e-9
 
@@ -37,7 +35,7 @@ class FormatError(Exception):
 
 
 class Node:
-    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "pay", "child")
+    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "pay", "child", "path")
 
 
 def _num(x):
@@ -101,10 +99,11 @@ class Game:
         self.hl = HandList(self.hands)
         self.r0 = self.r0full[:, self.hands]
         self.hc = COMBOS[self.hands]
-        self.ndec = 0
+        self.ndec = self.nend = self.ndeal = 0
+        self.pot_max = self.pot
         self.root = self._build(doc["tree"])
         self._load_strategy(doc, base_dir, arrays)
-        self.symmetry = self._symmetry()
+        self.symmetry = Symmetry.find(self) if self.ndeal else Symmetry.trivial(self.H)
 
     # ---- tree, rebuilt and checked against the rules ----
     def _build(self, tree):
@@ -155,7 +154,7 @@ class Game:
             acts, kids = t["actions"], t["children"]
             if len(acts) != len(kids) or len(acts) < 1:
                 raise FormatError(f"{path}: one child per action")
-            n.kind, n.player, n.acts, n.kids = "dec", p, [], []
+            n.kind, n.player, n.acts, n.kids, n.path = "dec", p, [], [], path
             n.id = self.ndec
             self.ndec += 1
             cur = max(s["street"][q] for q in ins)
@@ -210,6 +209,7 @@ class Game:
             s2["nboard"] += 1
             s2["ndeal"] += 1
             n.kind = "deal"
+            self.ndeal = max(self.ndeal, s2["ndeal"])
             n.child = self._node(t["deal"], s2, f"{path}/deal")
             return n
         if not self._closed(s):
@@ -221,6 +221,8 @@ class Game:
         if len(ins) >= 2 and short:
             raise FormatError(f"{path}: player {short[0]} has fewer chips in than the others but isn't all-in")
         n.kind = "end"
+        self.nend += 1
+        self.pot_max = max(self.pot_max, sum(s["total"]) + self.dead)
         n.pay = Payout(np.array(s["active"]), np.array(s["total"]), side_pots(s["total"], ins, self.dead))
         return n
 
@@ -263,65 +265,18 @@ class Game:
                 self.sum_dev = max(self.sum_dev, float(np.abs(tot[tot > 0] - 1.0).max()))
         self.strat[n.id] = a
 
-    def _symmetry(self):
-        """suit permutations that fix the board and leave the ranges, the hand list and every strategy unchanged"""
-        if not self._has_deal(self.root):
-            return Symmetry.trivial(self.H)
-        board = sorted(self.board)
-        cmaps, hmaps = [SUIT_PERMS[0]], [np.arange(self.H)]
-        for cm in SUIT_PERMS[1:]:
-            if sorted(cm[self.board]) != board:
-                continue
-            hm = hand_map(cm, self.hands)
-            if hm is None or not (self.r0[:, hm] == self.r0).all():
-                continue
-            if all(self._invariant(n, cm, hm) for n in self._decisions(self.root)):
-                cmaps.append(cm)
-                hmaps.append(hm)
-        return Symmetry(cmaps, hmaps)
-
-    def _invariant(self, n, cm, hm):
-        a = self.strat[n.id]
-        if n.depth == 0:
-            return bool((a[:, hm] == a).all())
-        free = np.setdiff1d(np.arange(52), self.board)
-        seqs = np.array([x for x in itertools.permutations(free, n.depth)]) if n.depth > 1 else free[:, None]
-        for chunk in np.array_split(seqs, max(1, len(seqs) // 256)):
-            if not (a[tuple(cm[chunk].T)][..., hm] == a[tuple(chunk.T)]).all():
-                return False
-        return True
-
-    def _has_deal(self, n):
+    def decisions(self, n=None):
+        n = self.root if n is None else n
         if n.kind == "deal":
-            return True
-        return n.kind == "dec" and any(self._has_deal(c) for c in n.kids)
-
-    def _decisions(self, n):
-        if n.kind == "deal":
-            yield from self._decisions(n.child)
+            yield from self.decisions(n.child)
         elif n.kind == "dec":
             yield n
             for c in n.kids:
-                yield from self._decisions(c)
+                yield from self.decisions(c)
 
-    # ---- the measurement ----
-    def check(self):
-        w = Walk(self)
-        Z = w.total_weight()
-        # Z comes out of inclusion-exclusion, so "no possible deal" shows up as rounding noise around 0: compare it
-        # with the weight before card removal (the product of the range totals)
-        scale = float(np.prod((w.reach()[0]).sum(1)))
-        if not Z > 1e-12 * scale:
-            raise FormatError("no deal where every player holds a hand from their range")
-        ev, br = w.run()
-        EV = (self.r0 * ev).sum(1) / Z
-        BR = (self.r0 * br).sum(1) / Z
-        gain = BR - EV
-        return dict(players=self.k, Z=Z, ev=EV.tolist(), br=BR.tolist(), gain_chips=gain.tolist(),
-                    gain_pct_pot=(gain / self.pot * 100).tolist(), gain_bb=(gain / self.bb).tolist(),
-                    max_pct_pot=float((gain / self.pot * 100).max()), mean_pct_pot=float((gain / self.pot * 100).mean()),
-                    zero_sum_check=float(EV.sum()), strategy_sum_dev=self.sum_dev, decision_nodes=self.ndec,
-                    hands=self.H)
+    def check(self, best_response=False):
+        from .measure import measure
+        return measure(self, best_response)
 
 
 def load(path):
