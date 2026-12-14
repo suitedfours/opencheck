@@ -27,31 +27,45 @@ The example is a 3-way river where every hand takes every action equally often, 
 gain:
 
 ```
-jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQc2h, pot 8, 108 decision nodes, 353 hands, 0.88 s
-  player           EV   gain chips      % pot         bb
-       0    -6.552681    26.221643  327.77053  26.221643
-       1     1.179963    27.808265  347.60331  27.808265
-       2     5.872718    26.287204  328.59005  26.287204
+jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQc2h, pot 8, 108 decision nodes, 353 hands, 0.27 s
+  player           EV   gain chips      % pot         bb       +-
+       0    -6.552681    26.221643  327.77053  26.221643    1e-09
+       1     1.179963    27.808265  347.60331  27.808265    1e-09
+       2     5.872718    26.287204  328.59005  26.287204    1e-09
   max 347.60331% of pot, mean 334.65463%; EVs sum to 0.5 (dead money 0.5); strategy rows off by up to 1.0e-06 before normalizing
+  worst nodes: root/bet 97.5 (player 1) 142.1177%; root (player 0) 137.3076%; root/bet 97.5/call (player 2) 79.6068%
+  worst hands: player 0 4c3c, 2s2c, 2d2c; player 1 8s8c, 8h8c, 8s8h; player 2 8s8c, 8h8c, 8s8h
 ```
 
 - **EV**: the player's average result in chips playing the file's strategy.
 - **gain**: how much more the best counter-strategy wins, in chips, as a % of the pot when the spot starts, and
   in big blinds. A big gain for one player means the other players' strategies are the ones that can be
   exploited.
+- **+-**: the most rounding can have moved the gain, in chips. It's a worst-case bound; the real error is
+  usually far smaller.
 - **max**: the largest gain over players. Quote this one.
 - **mean**: the average gain over players. GTO Wizard calls this "Nash distance".
+- **worst nodes**: the decisions where the counter-strategy gains the most over the file's own play, as % of the
+  pot. Each player's gains over all their nodes add up to their gain. Spots with more than one street also get
+  a table by street.
+- **worst hands**: the hands each player's gain comes from most.
 
-Add `--json out.json` to save the result.
+More options:
 
-The tests check the hand evaluator against every 5-card hand, the showdown math against brute-force deals, the
-suit shortcuts against walking every runout, and that bad files are refused:
+- `--json out.json` saves everything: the numbers above, the gain at every node, by street and per hand, the
+  tree size, runouts walked, run time, peak memory, the opencheck version and the input file's SHA-256.
+- Several files of the same spot, for example one solver at 100, 200 and 400 iterations, or two solvers:
+  `python3 -m opencheck a.json b.json c.json --csv curve.csv` prints one row per file. Files of different spots
+  are refused.
+- `--best-response br.npz` saves each player's counter-strategy: `s<node>` holds the best action per runout and
+  hand, -1 where no runout goes.
+- `--exact` also works the answer out in exact fractions and prints the difference. It's for small spots only.
+
+The tests check the hand evaluator against every 5-card hand, the showdown math against brute force, the float64
+result against exact fractions, the suit shortcuts against walking every runout, and that bad files are refused:
 
 ```sh
-python3 tests/test_evaluator.py
-python3 tests/test_showdown.py
-python3 tests/test_rules.py
-python3 tests/test_symmetry.py
+for t in tests/test_*.py; do python3 $t; done
 ```
 
 ## What it handles
@@ -118,8 +132,9 @@ One JSON document:
   - `{"end": true}`: a fold or a showdown. The checker works out which and pays it, side pots included.
 - **strategy**: one entry per decision node, numbered in preorder (a deal's child counted once). Each is an
   `[actions][hands]` array of probabilities. A node after k dealt cards is shaped `[52]*k + [actions, hands]`,
-  indexed by the dealt cards. Big strategies can go in `strategy_file`: an `.npz` next to the JSON holding the
-  same arrays as `s<node>`. Rows are normalized, and a hand whose row sums to 0 plays every action equally.
+  indexed by the dealt cards. Big strategies can go in
+  `strategy_file`: an `.npz` next to the JSON holding the same arrays as `s<node>`. Rows are normalized, and a
+  hand whose row sums to 0 plays every action equally.
 - **solver** (optional): the solver's own numbers (`claimed_gain_pct_pot` per player, `claimed_mean_pct_pot` or
   `claimed_br`), printed next to the checker's.
 
@@ -162,6 +177,9 @@ file says what it copies and what we picked. Ranges come from the Suited Fours a
 python3 -m opencheck.bench bench/sets/gtow-3w-jj8.json                       # list the spots and tree sizes
 python3 -m opencheck.bench bench/sets/gtow-3w-jj8.json jj8-river spot.json   # write one spot for a solver to fill in
 ```
+
+GTO Wizard quotes flop numbers with only the flop strategy held fixed and the turn and river re-solved. That
+takes a solver, so opencheck doesn't do it: its gains always hold every street to the file's strategy.
 
 ## Does the checker agree with solvers?
 
