@@ -7,7 +7,7 @@ from .cards import combo_str
 from .runouts import Symmetry
 from .walk import Walk
 
-STREETS = {3: "flop", 4: "turn", 5: "river"}
+STREETS = {0: "preflop", 3: "flop", 4: "turn", 5: "river"}
 U = 2.0 ** -53
 TOP = 10
 
@@ -63,7 +63,7 @@ def measure(game, best_response=False):
              error_bound_chips=err.tolist(), zero_sum_check=float(EV.sum()), strategy_sum_dev=g.sum_dev,
              decision_nodes=g.ndec, hands=g.H,
              tree=dict(decision_nodes=g.ndec, terminals=g.nend, deals=g.ndeal, hands=g.H,
-                       runouts=[w.rows[d] for d in sorted(w.rows)], suit_symmetries=len(w.root.sym)),
+                       runouts=[max(w.rows[d].values()) for d in sorted(w.rows)], suit_symmetries=len(w.root.sym)),
              by_street=by_street, node_sum_gap=gap,
              worst_nodes=[dict(node=n.id, player=n.player, path=n.path, gain_chips=float(loss[n.id]),
                                gain_pct_pot=float(pct(loss[n.id]))) for n in worst],

@@ -48,29 +48,55 @@ class Symmetry:
             hm = hand_map(cm, game.hands)
             if hm is None or not (game.r0[:, hm] == game.r0).all():
                 continue
-            if all(_invariant(game.strat[n.id], n.depth, game.board, cm, hm) for n in nodes):
+            if all(_invariant(game.strat[n.id], n.groups, game.board, cm, hm) for n in nodes):
                 cmaps.append(cm)
                 hmaps.append(hm)
         return cls(cmaps, hmaps)
 
 
-def _invariant(a, depth, board, cm, hm):
+def sequences(board, groups):
+    """every dealt-card sequence after deals of these sizes, each group's cards in increasing order: [n, sum]"""
+    seqs = np.zeros((1, 0), dtype=np.int64)
+    for m in groups:
+        out = []
+        for seq in seqs:
+            free = np.setdiff1d(np.arange(52), np.concatenate([board, seq]).astype(np.int64))
+            sub = np.array(list(itertools.combinations(free, m)), dtype=np.int64)
+            out.append(np.concatenate([np.broadcast_to(seq, (len(sub), len(seq))), sub], 1))
+        seqs = np.concatenate(out)
+    return seqs
+
+
+def canonical_order(seqs, groups):
+    """sort each group's cards, in place"""
+    at = 0
+    for m in groups:
+        seqs[:, at:at + m] = np.sort(seqs[:, at:at + m], 1)
+        at += m
+    return seqs
+
+
+def _invariant(a, groups, board, cm, hm):
     """a [52]*depth + [A, H] equals itself with the cards mapped by cm and the hands by hm, on every real runout"""
-    if depth == 0:
+    if not groups:
         return bool((a[:, hm] == a).all())
-    free = np.setdiff1d(np.arange(52), board)
-    seqs = np.array(list(itertools.permutations(free, depth)))
+    seqs = sequences(board, groups)
     for chunk in np.array_split(seqs, max(1, len(seqs) // 256)):
-        if not (a[tuple(cm[chunk].T)][..., hm] == a[tuple(chunk.T)]).all():
+        mapped = canonical_order(cm[chunk], groups)
+        if not (a[tuple(mapped.T)][..., hm] == a[tuple(chunk.T)]).all():
             return False
     return True
 
 
-class Runouts:
-    """rows of dealt-card sequences after the same number of deals"""
+ROW_BUDGET = 2 ** 28          # bytes of per-row showdown tables per chunk of runouts
+TABLES = 12                   # float64 or int64 arrays the heads-up showdown keeps per hand and runout
 
-    def __init__(self, board, dealt, hl, sym):
-        self.board, self.dealt, self.hl, self.sym = list(board), dealt, hl, sym
+
+class Runouts:
+    """rows of dealt-card sequences after the same deals; groups: how many cards each deal put out"""
+
+    def __init__(self, board, dealt, groups, hl, sym):
+        self.board, self.dealt, self.groups, self.hl, self.sym = list(board), dealt, groups, hl, sym
         self.hc = hl.hc
         self.ncards = len(self.board) + dealt.shape[1]
         on = np.zeros((len(dealt), 52), bool)
@@ -78,7 +104,7 @@ class Runouts:
         on[np.arange(len(dealt))[:, None], dealt] = True
         self.on = on
         self.live = ~(on[:, self.hc[:, 0]] | on[:, self.hc[:, 1]])           # [N, H]
-        self._next = self._s = self._ranked = None
+        self._next, self._s, self._ranked = {}, None, None
 
     def __len__(self):
         return len(self.dealt)
@@ -96,48 +122,93 @@ class Runouts:
             self._ranked = Ranked(self.strength(), self.hc)
         return self._ranked
 
-    def next(self):
-        """the rows one card later, and how to sum their values back onto these rows"""
-        if self._next is None:
-            self._next = Deal(self)
-        return self._next
+    def stabilizer(self, i):
+        """indices of the permutations that map row i's runout onto itself"""
+        seq, out = self.dealt[i], []
+        for j, cm in enumerate(self.sym.cmaps):
+            if (canonical_order(cm[seq][None].copy(), self.groups)[0] == seq).all():
+                out.append(j)
+        return tuple(out)
+
+    def next(self, m=1):
+        """the rows after m more cards come out together, and how to sum their values back onto these rows"""
+        if m not in self._next:
+            self._next[m] = Deal(self, m)
+        return self._next[m]
 
 
 class Deal:
-    """children of every row of a Runouts: one per class of next card under the permutations that fix the row"""
+    """the children of every row of a Runouts: one per class of m-card sets under the permutations that fix the row.
+    A class stands for `orbit` sets. Summing the children back, each parent adds its children's values times their
+    orbit sizes, then averages that over its own permutations, each read through the hand relabeling."""
 
-    def __init__(self, ro):
+    def __init__(self, ro, m):
         sym, N = ro.sym, len(ro)
-        dealt, parent, members = [], [], []          # members: (child row, permutation index), grouped by parent
+        self.ro, self.m = ro, m
+        self.unseen = 52 - ro.ncards              # cards the next ones come from, before the players' hands
+        dealt, parent, orbit, self.stab = [], [], [], []
         for i in range(N):
-            prefix = ro.dealt[i]
-            fix = [j for j, cm in enumerate(sym.cmaps) if (cm[prefix] == prefix).all()]
-            seen = set()
-            for c in np.nonzero(~ro.on[i])[0]:
-                if c in seen:
-                    continue
-                row = len(dealt)
-                dealt.append(np.append(prefix, c))
-                parent.append(i)
-                for j in fix:
-                    c2 = int(sym.cmaps[j][c])
-                    if c2 not in seen:
-                        seen.add(c2)
-                        members.append((row, j))
-        self.child = Runouts(ro.board, np.array(dealt, dtype=np.int64).reshape(len(dealt), -1), ro.hl, sym)
-        self.parent = np.array(parent)
-        mrow, mperm = np.array(members).T
-        self.starts = np.searchsorted(self.parent[mrow], np.arange(N))
-        self.mrow = mrow
-        self.size = np.bincount(mrow, minlength=len(dealt))   # runouts each child row stands for
-        self.trivial = len(sym) == 1
-        if not self.trivial:
-            inv = np.stack([np.argsort(h) for h in sym.hmaps])
-            self.ginv = inv[mperm]                 # values at a member = values at its class row, read through this
-        self.unseen = 52 - ro.ncards              # cards the next one comes from, before the players' hands
+            fix = ro.stabilizer(i)
+            self.stab.append(fix)
+            sub = np.array(list(itertools.combinations(np.nonzero(~ro.on[i])[0], m)), dtype=np.int64)
+            keep, size = _classes(sub, [sym.cmaps[j] for j in fix])
+            dealt.append(np.concatenate([np.broadcast_to(ro.dealt[i], (len(keep), ro.dealt.shape[1])), sub[keep]], 1))
+            parent.append(np.full(len(keep), i))
+            orbit.append(size)
+        self.dealt = np.concatenate(dealt)
+        self.parent = np.concatenate(parent)
+        self.orbit = np.concatenate(orbit).astype(np.float64)
+        self.groups = ro.groups + (m,)
+        rows = max(1, ROW_BUDGET // (ro.hl.n * 8 * TABLES))
+        self.cuts = list(range(0, len(self.dealt), rows)) + [len(self.dealt)]
+        self._child = None
+        self.symmetric = not all(len(s) == 1 for s in self.stab)
+        if self.symmetric:
+            self.inv = np.stack([np.argsort(h) for h in sym.hmaps])
 
-    def fold(self, v):
-        """v [M, k, H] on the child rows -> [N, k, H], summed over every next card"""
-        if not self.trivial:
-            v = v[self.mrow[:, None, None], np.arange(v.shape[1])[None, :, None], self.ginv[:, None, :]]
-        return np.add.reduceat(v, self.starts, axis=0)
+    def __len__(self):
+        return len(self.dealt)
+
+    def chunks(self):
+        """(child Runouts, row slice) in pieces small enough for the showdown tables; one piece is kept"""
+        if len(self.cuts) == 2:
+            if self._child is None:
+                self._child = self.make(slice(None))
+            yield self._child, slice(None)
+            return
+        for lo, hi in zip(self.cuts[:-1], self.cuts[1:]):
+            yield self.make(slice(lo, hi)), slice(lo, hi)
+
+    def make(self, sl):
+        ro = self.ro
+        return Runouts(ro.board, self.dealt[sl], self.groups, ro.hl, ro.sym)
+
+    def add(self, acc, v, sl):
+        """acc [N, k, H] += child values v on rows sl, times their orbit sizes"""
+        par = self.parent[sl]
+        starts = np.flatnonzero(np.diff(par, prepend=-1))
+        acc[par[starts]] += np.add.reduceat(v * self.orbit[sl, None, None] if self.symmetric else v, starts, axis=0)
+
+    def symmetrize(self, acc):
+        if not self.symmetric:
+            return acc
+        out = np.empty_like(acc)
+        for fix in set(self.stab):
+            rows = np.array([i for i, s in enumerate(self.stab) if s == fix])
+            out[rows] = sum(acc[rows][:, :, self.inv[j]] for j in fix) / len(fix)
+        return out
+
+
+def _classes(sub, cmaps):
+    """sub [C, m] card sets, sorted; cmaps: a group of card maps -> (indices of one set per class, class sizes)"""
+    bit = np.int64(1) << np.arange(52, dtype=np.int64)
+    keys = []
+    for lo in range(0, len(sub), 1 << 18):
+        part = sub[lo:lo + (1 << 18)]
+        keys.append(np.stack([bit[cm[part]].sum(1) for cm in cmaps]))
+    keys = np.concatenate(keys, 1)                                       # [|group|, C]: each image as a bit set
+    own = keys[0]
+    rep = own == keys.min(0)
+    k = np.sort(keys[:, rep], 0)
+    size = 1 + (k[1:] != k[:-1]).sum(0)
+    return np.nonzero(rep)[0], size

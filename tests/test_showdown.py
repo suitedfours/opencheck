@@ -69,7 +69,7 @@ def run(seed=0, cases=50):
         k = [2, 3, 4, 5, 6][t % 5]
         nsup = {2: 30, 3: 16, 4: 9, 5: 6, 6: 4}[k]
         board, hands, R = spot(rng, k, nsup, paired=(t % 3 == 0))
-        ro = Runouts(board, np.zeros((1, 0), dtype=np.int64), HandList(hands), Symmetry.trivial(len(hands)))
+        ro = Runouts(board, np.zeros((1, 0), dtype=np.int64), (), HandList(hands), Symmetry.trivial(len(hands)))
         R = R * ro.live[0]
         active = rng.random(k) < 0.75
         if not active.any():

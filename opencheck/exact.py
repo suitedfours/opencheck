@@ -4,6 +4,7 @@ It shares only the rules (the tree, already checked) and the hand evaluator with
 verify it."""
 import itertools
 from fractions import Fraction
+from math import comb
 
 from .evaluator import strength
 
@@ -55,13 +56,12 @@ def exact(game):
             v = sum((w * settle(n, seat, dealt)[p] for seat, w in states), Fraction(0))
             return v, v
         if n.kind == "deal":
-            left = 52 - len(board) - len(dealt) - 2 * k
+            left = comb(52 - len(board) - len(dealt) - 2 * k, n.m)
+            free = [c for c in range(52) if c not in board and c not in dealt]
             ev = br = Fraction(0)
-            for c in range(52):
-                if c in board or c in dealt:
-                    continue
-                sub = [(seat, w) for seat, w in states if all(c not in cards[x] for x in seat)]
-                e, b = walk(n.child, p, h, dealt + (c,), sub)
+            for cs in itertools.combinations(free, n.m):
+                sub = [(seat, w) for seat, w in states if all(not cards[x] & set(cs) for x in seat)]
+                e, b = walk(n.child, p, h, dealt + cs, sub)
                 ev, br = ev + e, br + b
             return ev / left, br / left
         if n.player == p:

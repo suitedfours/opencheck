@@ -4,6 +4,8 @@ hand under the file's strategies (ev) and under a best response to the others (b
 Along the way it records, at each decision node of player p, how much p's best response gains there over p's
 own strategy with the best response played below: sum over hands of p's reach times (max_a b_a - sum_a s_a b_a).
 These local losses add up to p's whole gain, so they say where it comes from."""
+from math import comb
+
 import numpy as np
 
 from .runouts import Runouts
@@ -21,10 +23,10 @@ def strategy_rows(raw, dealt):
 class Walk:
     def __init__(self, game, symmetry, keep_best=False):
         self.g = game
-        self.root = Runouts(game.board, np.zeros((1, 0), dtype=np.int64), game.hl, symmetry)
+        self.root = Runouts(game.board, np.zeros((1, 0), dtype=np.int64), (), game.hl, symmetry)
         self.hero = game.r0 > 0
         self.loss = np.zeros(game.ndec)              # chips (times Z) each decision node's player gains there
-        self.rows = {}                               # deals so far -> runouts walked
+        self.rows = {}                               # cards dealt -> {deal node: runouts walked under it}
         self.best = {} if keep_best else None        # node id -> [(dealt [N, d], best action [N, H])]
 
     def reach(self):
@@ -51,11 +53,17 @@ class Walk:
             v = values(ro, R, self.hero[None] & ro.live[:, None, :], n.pay)
             return v, v
         if n.kind == "deal":
-            d = ro.next()
-            left = d.unseen - 2 * k
-            self.rows[n.depth + 1] = len(d.child)
-            e, b = self._walk(n.child, d.child, R[d.parent] * d.child.live[:, None, :], w[d.parent] * d.size / left)
-            return d.fold(e) / left, d.fold(b) / left
+            d = ro.next(n.m)
+            left = comb(d.unseen - 2 * k, n.m)
+            per_node = self.rows.setdefault(n.depth + n.m, {})
+            per_node[id(n)] = per_node.get(id(n), 0) + len(d)
+            ev, br = np.zeros_like(R), np.zeros_like(R)
+            for child, sl in d.chunks():
+                par = d.parent[sl]
+                e, b = self._walk(n.child, child, R[par] * child.live[:, None, :], w[par] * d.orbit[sl] / left)
+                d.add(ev, e, sl)
+                d.add(br, b, sl)
+            return d.symmetrize(ev) / left, d.symmetrize(br) / left
         p = n.player
         sig = strategy_rows(self.g.strat[n.id], ro.dealt)
         ev = np.zeros_like(R)

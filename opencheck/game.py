@@ -35,7 +35,7 @@ class FormatError(Exception):
 
 
 class Node:
-    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "pay", "child", "path")
+    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "groups", "m", "pay", "child", "path")
 
 
 def _num(x):
@@ -62,8 +62,8 @@ class Game:
             self.board = parse_cards(g["board"])
         except ValueError as e:
             raise FormatError(f"board: {e}")
-        if len(self.board) not in (3, 4, 5) or len(set(self.board)) != len(self.board):
-            raise FormatError("board: 3, 4 or 5 different cards")
+        if len(self.board) not in (0, 3, 4, 5) or len(set(self.board)) != len(self.board):
+            raise FormatError("board: none (preflop), or 3, 4 or 5 different cards")
         self.pot = _num(g["pot"])
         if self.pot <= 0:
             raise FormatError("pot must be more than 0")
@@ -108,8 +108,10 @@ class Game:
     # ---- tree, rebuilt and checked against the rules ----
     def _build(self, tree):
         k = self.k
-        state = dict(active=[True] * k, street=[0.0] * k, total=list(self.contrib0), acted=[False] * k,
-                     nboard=len(self.board), ndeal=0, last=-1)
+        preflop = not self.board
+        state = dict(active=[True] * k, street=list(self.contrib0) if preflop else [0.0] * k,
+                     total=list(self.contrib0), acted=[False] * k, nboard=len(self.board), ndeal=0, groups=(),
+                     first=0, last=-1)
         return self._node(tree, state, "root")
 
     def _closed(self, s):
@@ -138,7 +140,7 @@ class Game:
 
     def _node(self, t, s, path):
         n = Node()
-        n.depth = s["ndeal"]
+        n.depth, n.groups = s["ndeal"], s["groups"]
         ins = [q for q in range(self.k) if s["active"][q]]
         if "player" in t:
             p = t["player"]
@@ -196,21 +198,30 @@ class Game:
                 n.kids.append(self._node(child, s2, f"{path}/{a}"))
             return n
         if "deal" in t:
-            if not self._closed(s):
-                raise FormatError(f"{path}: a card is dealt before the betting is over")
-            if s["nboard"] >= 5:
-                raise FormatError(f"{path}: no card left to deal")
-            if len(ins) < 2:
-                raise FormatError(f"{path}: a card is dealt after everyone else folded")
+            # deals in a row with no decision between put their cards out together, as one unordered set
             s2 = {key: (list(v) if isinstance(v, list) else v) for key, v in s.items()}
-            s2["street"] = [0.0] * self.k
-            s2["acted"] = [False] * self.k
-            s2["last"] = -1
-            s2["nboard"] += 1
-            s2["ndeal"] += 1
-            n.kind = "deal"
+            m = 0
+            while "deal" in t:
+                if not self._closed(s2):
+                    raise FormatError(f"{path}: a card is dealt before the betting is over")
+                if s2["nboard"] >= 5:
+                    raise FormatError(f"{path}: no card left to deal")
+                if len(ins) < 2:
+                    raise FormatError(f"{path}: a card is dealt after everyone else folded")
+                if s2["nboard"] == 0:
+                    s2["first"] = 1 if self.k == 2 else self.k - 2
+                s2["street"] = [0.0] * self.k
+                s2["acted"] = [False] * self.k
+                s2["last"] = s2["first"] - 1
+                s2["nboard"] += 1
+                s2["ndeal"] += 1
+                m += 1
+                t = t["deal"]
+                path += "/deal"
+            s2["groups"] = s2["groups"] + (m,)
+            n.kind, n.m = "deal", m
             self.ndeal = max(self.ndeal, s2["ndeal"])
-            n.child = self._node(t["deal"], s2, f"{path}/deal")
+            n.child = self._node(t, s2, path)
             return n
         if not self._closed(s):
             raise FormatError(f"{path}: the hand ends before the betting is over")

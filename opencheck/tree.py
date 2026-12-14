@@ -11,12 +11,16 @@ This is the convention the Suited Fours solvers use, written out here so any sol
 """
 import numpy as np
 
+from .cards import cards
+
 EPS = 1e-9
 
 
 def build(game, menu):
     k = int(game["players"])
-    nboard = len(game["board"]) if isinstance(game["board"], list) else len(game["board"].replace(" ", "")) // 2
+    nboard = len(cards(game["board"]))
+    if nboard not in (3, 4, 5):
+        raise ValueError("bet-menu trees start on the flop, turn or river")
     streets = 6 - nboard
     if len(menu) != streets:
         raise ValueError(f"menu needs {streets} streets")
