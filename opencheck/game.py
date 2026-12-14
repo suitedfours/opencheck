@@ -5,13 +5,16 @@ matches the largest street amount, capped by the stack; bets and raises name the
 checked against the rules (who may fold, check, call, bet; when a street must end), and terminal payoffs come from
 the pot this module builds, not from anything in the file. All arithmetic is float64.
 """
+import itertools
 import json
 import os
 
 import numpy as np
 
-from .cards import COMBOS, NCOMBO, cards as parse_cards, parse_range
-from .showdown import Board, values, weight_total
+from .cards import COMBOS, NCOMBO, HandList, cards as parse_cards, parse_range
+from .runouts import SUIT_PERMS, Symmetry, hand_map
+from .showdown import Payout
+from .walk import Walk
 
 EPS = 1e-9
 
@@ -21,7 +24,7 @@ class FormatError(Exception):
 
 
 class Node:
-    __slots__ = ("kind", "player", "acts", "kids", "id", "active", "contrib", "nboard", "child")
+    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "pay", "child")
 
 
 def _num(x):
@@ -71,11 +74,13 @@ class Game:
         else:
             self.hands = np.nonzero(self.r0full.sum(0) > 0)[0]
         self.H = len(self.hands)
+        self.hl = HandList(self.hands)
         self.r0 = self.r0full[:, self.hands]
         self.hc = COMBOS[self.hands]
         self.ndec = 0
         self.root = self._build(doc["tree"])
         self._load_strategy(doc, base_dir, arrays)
+        self.symmetry = self._symmetry()
 
     # ---- tree, rebuilt and checked against the rules ----
     def _build(self, tree):
@@ -102,9 +107,7 @@ class Game:
 
     def _node(self, t, s, path):
         n = Node()
-        n.active = list(s["active"])
-        n.contrib = np.array(s["total"])
-        n.nboard = s["nboard"]
+        n.depth = s["ndeal"]
         ins = [q for q in range(self.k) if s["active"][q]]
         if "player" in t:
             p = t["player"]
@@ -179,112 +182,100 @@ class Game:
             # an uncalled part of a bet goes back; with equal stacks this never happens
             raise FormatError(f"{path}: players still in have different chips in (side pots aren't supported)")
         n.kind = "end"
+        pot = float(sum(s["total"]) + self.dead)
+        n.pay = Payout(np.array(s["active"]), np.array(s["total"]), [(tuple(ins), pot)])
         return n
 
     # ---- strategies ----
     def _load_strategy(self, doc, base_dir, arrays=None):
-        self.strat = {}
         if arrays is not None:
             src = arrays
         elif "strategy_file" in doc:
-            z = np.load(os.path.join(base_dir, doc["strategy_file"]))
+            z = np.load(os.path.join(base_dir, doc["strategy_file"]), allow_pickle=False)
             src = {int(key[1:]): z[key] for key in z.files if key.startswith("s")}
         else:
             src = {int(key): np.asarray(v, dtype=np.float64) for key, v in doc["strategy"].items()}
+        self.strat = {}
         self.sum_dev = 0.0
-        self._attach(self.root, src, 0)
+        self._attach(self.root, src)
         missing = [i for i in range(self.ndec) if i not in self.strat]
         if missing:
             raise FormatError(f"no strategy for decision nodes {missing[:10]}")
 
-    def _attach(self, n, src, depth):
-        if n.kind == "dec":
-            if n.id not in src:
-                return
-            a = np.asarray(src[n.id], dtype=np.float64)
-            want = tuple([52] * depth) + (len(n.acts), self.H)
-            if a.shape != want:
-                raise FormatError(f"strategy for node {n.id}: shape {a.shape}, want {want}")
-            if not np.isfinite(a).all():
+    def _attach(self, n, src):
+        if n.kind == "deal":
+            self._attach(n.child, src)
+        if n.kind != "dec":
+            return
+        for c in n.kids:
+            self._attach(c, src)
+        if n.id not in src:
+            return
+        a = np.asarray(src[n.id], dtype=np.float64)
+        want = (52,) * n.depth + (len(n.acts), self.H)
+        if a.shape != want:
+            raise FormatError(f"strategy for node {n.id}: shape {a.shape}, want {want}")
+        for block in (a if n.depth else [a]):              # one leading card at a time: no full-size temporaries
+            if not np.isfinite(block).all():
                 raise FormatError(f"strategy for node {n.id}: not a finite number")
-            if (a < -1e-12).any():
+            if (block < -1e-12).any():
                 raise FormatError(f"strategy for node {n.id}: negative probability")
-            a = np.maximum(a, 0.0)
-            tot = a.sum(-2, keepdims=True)
-            # rows that sum to 0 (hands that never get here) play uniformly; the rest are normalized
-            self.sum_dev = max(self.sum_dev, float(np.abs(np.where(tot > 0, tot, 1.0) - 1.0).max()))
-            self.strat[n.id] = np.where(tot > 0, a / np.where(tot > 0, tot, 1.0), 1.0 / len(n.acts))
+            tot = np.maximum(block, 0.0).sum(-2)
+            if (tot > 0).any():
+                self.sum_dev = max(self.sum_dev, float(np.abs(tot[tot > 0] - 1.0).max()))
+        self.strat[n.id] = a
+
+    def _symmetry(self):
+        """suit permutations that fix the board and leave the ranges, the hand list and every strategy unchanged"""
+        if not self._has_deal(self.root):
+            return Symmetry.trivial(self.H)
+        board = sorted(self.board)
+        cmaps, hmaps = [SUIT_PERMS[0]], [np.arange(self.H)]
+        for cm in SUIT_PERMS[1:]:
+            if sorted(cm[self.board]) != board:
+                continue
+            hm = hand_map(cm, self.hands)
+            if hm is None or not (self.r0[:, hm] == self.r0).all():
+                continue
+            if all(self._invariant(n, cm, hm) for n in self._decisions(self.root)):
+                cmaps.append(cm)
+                hmaps.append(hm)
+        return Symmetry(cmaps, hmaps)
+
+    def _invariant(self, n, cm, hm):
+        a = self.strat[n.id]
+        if n.depth == 0:
+            return bool((a[:, hm] == a).all())
+        free = np.setdiff1d(np.arange(52), self.board)
+        seqs = np.array([x for x in itertools.permutations(free, n.depth)]) if n.depth > 1 else free[:, None]
+        for chunk in np.array_split(seqs, max(1, len(seqs) // 256)):
+            if not (a[tuple(cm[chunk].T)][..., hm] == a[tuple(chunk.T)]).all():
+                return False
+        return True
+
+    def _has_deal(self, n):
+        if n.kind == "deal":
+            return True
+        return n.kind == "dec" and any(self._has_deal(c) for c in n.kids)
+
+    def _decisions(self, n):
+        if n.kind == "deal":
+            yield from self._decisions(n.child)
+        elif n.kind == "dec":
+            yield n
             for c in n.kids:
-                self._attach(c, src, depth)
-        elif n.kind == "deal":
-            self._attach(n.child, src, depth + 1)
+                yield from self._decisions(c)
 
     # ---- the measurement ----
-    def solve_values(self):
-        """one walk: (ev [k, H], br [k, H]) at the root, unnormalized counterfactual values"""
-        bd = self._board(tuple())
-        R = self.r0 * bd.live
-        return self._walk(self.root, tuple(), R)
-
-    def _board(self, dealt):
-        key = dealt
-        if not hasattr(self, "_bcache"):
-            self._bcache = {}
-        if key not in self._bcache:
-            if len(self._bcache) > 4096:
-                self._bcache.clear()
-            self._bcache[key] = Board(self.board + list(dealt), self.hands)
-        return self._bcache[key]
-
-    def _walk(self, n, dealt, R):
-        k = self.k
-        if n.kind == "end":
-            bd = self._board(dealt)
-            hl = (self.r0 > 0) & bd.live[None, :]
-            pot_total = float(n.contrib.sum() + self.dead)
-            v = values(bd, R, hl, np.array(n.active), n.contrib, pot_total)
-            return v, v
-        if n.kind == "deal":
-            bd = self._board(dealt)
-            nrem = 52 - len(bd.board) - 2 * k
-            ev = np.zeros_like(R); br = np.zeros_like(R)
-            for c in range(52):
-                if c in bd.board:
-                    continue
-                keep = ~((self.hc[:, 0] == c) | (self.hc[:, 1] == c))
-                e, b = self._walk(n.child, dealt + (c,), R * keep)
-                ev += e * keep; br += b * keep
-            return ev / nrem, br / nrem
-        p = n.player
-        sig = self.strat[n.id]
-        for c in dealt:
-            sig = sig[c]
-        ev = np.zeros_like(R); br = np.zeros_like(R)
-        brp = None
-        for a, child in enumerate(n.kids):
-            Ra = R.copy()
-            Ra[p] = R[p] * sig[a]
-            e, b = self._walk(child, dealt, Ra)
-            for q in range(k):
-                if q == p:
-                    ev[q] += sig[a] * e[q]
-                else:
-                    ev[q] += e[q]
-                    br[q] += b[q]
-            brp = b[p] if brp is None else np.maximum(brp, b[p])
-        br[p] = brp
-        return ev, br
-
     def check(self):
-        bd = self._board(tuple())
-        R = self.r0 * bd.live
-        Z = float((R[0] * weight_total(bd, R, 0, R[0] > 0)).sum())
+        w = Walk(self)
+        Z = w.total_weight()
         # Z comes out of inclusion-exclusion, so "no possible deal" shows up as rounding noise around 0: compare it
         # with the weight before card removal (the product of the range totals)
-        scale = float(np.prod(R.sum(1)))
+        scale = float(np.prod((w.reach()[0]).sum(1)))
         if not Z > 1e-12 * scale:
             raise FormatError("no deal where every player holds a hand from their range")
-        ev, br = self.solve_values()
+        ev, br = w.run()
         EV = (self.r0 * ev).sum(1) / Z
         BR = (self.r0 * br).sum(1) / Z
         gain = BR - EV

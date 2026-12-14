@@ -16,6 +16,24 @@ _ID = {(int(a), int(b)): i for i, (a, b) in enumerate(COMBOS)}
 COMBO_MASK = (np.uint64(1) << COMBOS[:, 0].astype(np.uint64)) | (np.uint64(1) << COMBOS[:, 1].astype(np.uint64))
 
 
+class HandList:
+    """the combos a spot's strategies have columns for, with the index tables the showdown sums use"""
+
+    def __init__(self, hands):
+        self.ids = np.asarray(hands, dtype=np.int64)
+        self.n = n = len(self.ids)
+        self.hc = COMBOS[self.ids]
+        self.mask = COMBO_MASK[self.ids]
+        self.one_a = np.zeros((n, 52))                     # hand -> its lower card, one-hot
+        self.one_a[np.arange(n), self.hc[:, 0]] = 1
+        self.one_b = np.zeros((n, 52))
+        self.one_b[np.arange(n), self.hc[:, 1]] = 1
+        self.cards = self.one_a + self.one_b
+        self.at = np.full(52 * 52, n)                      # card pair x * 52 + y -> hand index, n if not listed
+        self.at[self.hc[:, 0] * 52 + self.hc[:, 1]] = np.arange(n)
+        self.at[self.hc[:, 1] * 52 + self.hc[:, 0]] = np.arange(n)
+
+
 def card(text):
     """'As' -> 51"""
     text = text.strip()
