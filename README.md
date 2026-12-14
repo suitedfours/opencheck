@@ -44,13 +44,14 @@ jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQ
 
 Add `--json out.json` to save the result.
 
-The tests check the hand evaluator against every 5-card hand, the showdown math against brute-force deals, and
-that bad files are refused:
+The tests check the hand evaluator against every 5-card hand, the showdown math against brute-force deals, the
+suit shortcuts against walking every runout, and that bad files are refused:
 
 ```sh
 python3 tests/test_evaluator.py
 python3 tests/test_showdown.py
 python3 tests/test_rules.py
+python3 tests/test_symmetry.py
 ```
 
 ## What it handles
@@ -72,7 +73,9 @@ How long it takes, single-threaded:
 | 3- and 4-player rivers | 7 to 92 s |
 | 6-player river, 68 to 82 hands, check or all-in | 6 to 7 min |
 
-Multiway flops are the slowest case: every turn and river card is walked separately, with no suit shortcuts.
+When the ranges and the strategy don't change if you swap suits that the board doesn't tell apart, runouts that
+are the same up to those swaps are walked once. Monotone flops gain the most. The checker tests this entry by
+entry and only uses the swaps that hold exactly.
 
 ## The file format
 
