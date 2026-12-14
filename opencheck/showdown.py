@@ -39,13 +39,10 @@ def card_matrices(W, hc):
     return M
 
 
-def disjoint_weight(f, hc):
+def disjoint_weight(f, hl):
     """f [N, H] one player's weights per board -> [N, H]: their total weight on hands disjoint from each hand"""
-    N, H = f.shape
-    rows = np.repeat(np.arange(N) * 52, H)
-    per_card = (np.bincount(rows + np.tile(hc[:, 0], N), f.ravel(), N * 52)
-                + np.bincount(rows + np.tile(hc[:, 1], N), f.ravel(), N * 52)).reshape(N, 52)
-    return f.sum(1, keepdims=True) - per_card[:, hc[:, 0]] - per_card[:, hc[:, 1]] + f
+    per_card = f @ hl.cards
+    return f.sum(1, keepdims=True) - per_card[:, hl.hc[:, 0]] - per_card[:, hl.hc[:, 1]] + f
 
 
 class Ranked:
@@ -123,10 +120,9 @@ def values(ro, R, hero, pay):
 
 def _values2(ro, R, pay):
     out = np.empty_like(R)
-    hc = ro.hl.hc
     for p in (0, 1):
         f = R[:, 1 - p]
-        W = disjoint_weight(f, hc)
+        W = disjoint_weight(f, ro.hl)
         v = -pay.contrib[p] * W
         for who, amount in pay.pots:
             if p not in who:
@@ -199,7 +195,7 @@ class Tuples:
         self.inc[np.arange(len(iu)), ju] = 1
         self.zero = np.zeros(T, dtype=np.int64)
         self.pair_hand = hl.at[F[:, iu] * 52 + F[:, ju]]              # hand index of each card pair in F
-        self._idx, self._mat = {}, {}
+        self._idx = {}
 
     def idx(self, kind, one):
         """flat indices: into [B, 52] per card of F (card), into padded [B, H + 1] per card pair of F (pair) or
@@ -219,21 +215,22 @@ class Tuples:
             self._idx[key] = x if one else x + (self.li * width).reshape((-1,) + (1,) * (x.ndim - 1))
         return self._idx[key]
 
-    def mat(self, m, lazy):
-        """per-matrix pieces: T_F, rg(e) - gF(e) [T, f], G above the diagonal of F x F, the rows of G at F if lazy"""
+    def mat(self, m, lazy, memo):
+        """per-matrix pieces: T_F, rg(e) - gF(e) [T, f], G above the diagonal of F x F, the rows of G at F if lazy.
+        memo holds them for one batch of evaluations, while every Mat in it is alive."""
         key = (id(m), lazy)
-        if key not in self._mat:
+        if key not in memo:
             one = m.B == 1
             tri = m.Wp[self.idx("pair", one)]
             rF = m.r.ravel()[self.idx("card", one)]
             TF = m.T[self.zero if one else self.li] - rF @ np.ones(rF.shape[1]) + tri @ np.ones(tri.shape[1])
             rows = m.Wp[self.idx("rows", one)].sum(1) if lazy else None
-            self._mat[key] = (TF, rF - tri @ self.inc, tri, rows)
-        return self._mat[key]
+            memo[key] = (TF, rF - tri @ self.inc, tri, rows)
+        return memo[key]
 
-    def eval(self, pr):
-        TFg, dg, tg, rowg = self.mat(pr.g, pr.lazy)
-        TFh, dh, th, rowh = self.mat(pr.h, pr.lazy)
+    def eval(self, pr, memo):
+        TFg, dg, tg, rowg = self.mat(pr.g, pr.lazy, memo)
+        TFh, dh, th, rowh = self.mat(pr.h, pr.lazy, memo)
         one = pr.B == 1
         if pr.lazy:
             X = np.einsum("ij,ij->i", tg, th) - np.einsum("ij,ij->i", rowg, rowh)
@@ -290,7 +287,7 @@ def _batch_values(hl, s, R, support, p, hero, pay, enum, closed):
     if len(T_row) == 0:
         return out.reshape(N, H)
     F = np.concatenate([hc[x] for x in T_idx], 1)
-    W = Tuples(F, T_row, hl).eval(Pair(Mat(R[:, c1], hl), Mat(R[:, c2], hl), len(T_row), F.shape[1]))
+    W = Tuples(F, T_row, hl).eval(Pair(Mat(R[:, c1], hl), Mat(R[:, c2], hl), len(T_row), F.shape[1]), {})
     total = -pay.contrib[p] * W
     for who, amount in pay.pots:
         if p not in who:
@@ -332,7 +329,8 @@ def _share(s, R, hl, T_row, T_idx, F, enum, closed, who):
             else:
                 mats.append((Mat(R[row, q], hl), None))
         (a1, b1), (a2, b2) = mats
-        pair = lambda g, h: tu.eval(Pair(g, h, len(tuples), f))
+        memo = {}
+        pair = lambda g, h: tu.eval(Pair(g, h, len(tuples), f), memo)
         c0, c1, c2 = pair(a1, a2), 0.0, 0.0
         if b2 is not None:
             c1 = c1 + pair(a1, b2)
