@@ -1,15 +1,31 @@
 """Terminal values against brute-force deal enumeration: 2 to 6 players, random boards and small random ranges
-that share cards (so card removal matters), showdowns with ties (paired boards), folds, folded players."""
+that share cards (so card removal matters), showdowns with ties (paired boards), folds, folded players, side pots."""
 import itertools, os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from opencheck.cards import COMBOS, HandList, combo_id
 from opencheck.evaluator import strength
+from opencheck.game import side_pots
 from opencheck.runouts import Runouts, Symmetry
 from opencheck.showdown import Payout, values
 
 
-def brute(board, hands, R, hero, pay):
+def settle(contrib, active, s, dead):
+    """net chips per player: repeatedly peel the smallest stake still in off everyone and give it to the best hand
+    among the players still in at that level"""
+    left, net, extra = list(contrib), [-c for c in contrib], dead
+    while any(left[q] > 0 for q in active):
+        live = [q for q in active if left[q] > 0]
+        m = min(left[q] for q in live)
+        pot = sum(min(x, m) for x in left) + extra
+        left, extra = [x - min(x, m) for x in left], 0.0
+        win = [q for q in live if s[q] == max(s[q] for q in live)]
+        for q in win:
+            net[q] += pot / len(win)
+    return net
+
+
+def brute(board, hands, R, hero, active, contrib, dead):
     """every deal of the other players' hands, listed one by one"""
     k, H = R.shape
     cards = [set(COMBOS[h].tolist()) for h in hands]
@@ -23,11 +39,7 @@ def brute(board, hands, R, hero, pay):
                 used = [c for q in range(k) for c in cards[seat[q]]]
                 if len(set(used)) < len(used) or set(used) & set(board):
                     continue
-                net = -pay.contrib[p]
-                for who, amount in pay.pots:
-                    best = max(s[seat[q]] for q in who)
-                    win = [q for q in who if s[seat[q]] == best]
-                    net += amount / len(win) if p in win else 0.0
+                net = settle(contrib, active, [s[seat[q]] for q in range(k)], dead)[p]
                 out[p, h] += np.prod([R[q, seat[q]] for q in others]) * net
     return out
 
@@ -63,13 +75,16 @@ def run(seed=0, cases=50):
         if not active.any():
             active[rng.integers(k)] = True
         contrib = np.where(active, 7.0, rng.choice([2.0, 3.0], k))
-        pay = Payout(active, contrib, [(tuple(np.nonzero(active)[0]), contrib.sum() + 1.5)])
+        if t % 2:                               # all-ins for different amounts: side pots
+            contrib = np.where(active, rng.choice([4.0, 5.5, 7.0], k), contrib)
+        ins = [int(q) for q in np.nonzero(active)[0]]
+        pay = Payout(active, contrib, side_pots(contrib.tolist(), ins, 1.5))
         hero = np.zeros((k, len(hands)), bool)
         for q in range(k):
             hero[q, rng.choice(len(hands), 6, replace=False)] = True
         hero = (hero | (R > 0)) & ro.live[0]
         v = values(ro, R[None], hero[None], pay)[0]
-        b = brute(board, hands, R, hero, pay)
+        b = brute(board, hands, R, hero, ins, contrib.tolist(), 1.5)
         err = np.abs(v - b).max() / max(1.0, np.abs(b).max())
         worst = max(worst, err)
         assert err < 1e-12, (t, k, err)

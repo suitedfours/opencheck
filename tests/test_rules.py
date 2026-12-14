@@ -120,6 +120,20 @@ d["tree"]["children"][0]["player"] = 2
 d["tree"]["children"][0]["children"][0]["player"] = 1
 check("3 players, player 2 answering before player 1 refused", refused(d, a3))
 
+# side pots: player 0 calls all-in for 2 of player 1's bet of 4, the other 2 go back
+side = copy.deepcopy(base)
+side["game"].pop("stack")
+side["game"]["stacks"] = [2.0, 5.0]
+side["tree"] = {"player": 0, "actions": ["check"], "children": [{"player": 1, "actions": ["check", "bet 4"], "children": [
+    E, {"player": 0, "actions": ["fold", "call"], "children": [E, E]}]}]}
+r = Game(side, arrays={0: np.ones((1, H)), 1: np.full((2, H), .5), 2: np.full((2, H), .5)}).check()
+check("side pot worked by hand: EVs -0.125 / 0.125, gains 0.625 / 0.125",
+      np.allclose(r["ev"], [-0.125, 0.125], atol=1e-15) and np.allclose(r["gain_chips"], [0.625, 0.125], atol=1e-15))
+d = copy.deepcopy(base)
+d["game"]["contrib"] = [0.75, 0.25]
+d["tree"] = {"player": 0, "actions": ["check"], "children": [{"player": 1, "actions": ["check"], "children": [E]}]}
+check("showdown with fewer chips in and not all-in refused", refused(d, {0: np.ones((1, H)), 1: np.ones((1, H))}))
+
 # non-finite numbers
 for label, val in (("NaN", np.nan), ("inf", np.inf)):
     a = {i: x.copy() for i, x in arrays.items()}

@@ -19,6 +19,19 @@ from .walk import Walk
 EPS = 1e-9
 
 
+def side_pots(total, ins, dead):
+    """[(players who can win it, chips)]: the main pot with the dead money, then a side pot for each higher all-in"""
+    levels = sorted({round(total[q], 9) for q in ins})
+    pots, prev = [], 0.0
+    for level in levels:
+        chips = sum(min(t, level) - min(t, prev) for t in total)
+        pots.append((tuple(q for q in ins if total[q] >= level - EPS), chips))
+        prev = level
+    pots[0] = (pots[0][0], pots[0][1] + dead)
+    pots[-1] = (pots[-1][0], pots[-1][1] + sum(max(0.0, t - prev) for t in total))
+    return pots
+
+
 class FormatError(Exception):
     pass
 
@@ -203,12 +216,12 @@ class Game:
             raise FormatError(f"{path}: the hand ends before the betting is over")
         if len(ins) >= 2 and s["nboard"] < 5:
             raise FormatError(f"{path}: showdown before the river (an all-in needs its cards dealt)")
-        if len(ins) >= 2 and len({round(s['total'][q], 9) for q in ins}) > 1:
-            # an uncalled part of a bet goes back; with equal stacks this never happens
-            raise FormatError(f"{path}: players still in have different chips in (side pots aren't supported)")
+        top = max(s["total"][q] for q in ins)
+        short = [q for q in ins if s["total"][q] < top - EPS and not self._allin(s, q)]
+        if len(ins) >= 2 and short:
+            raise FormatError(f"{path}: player {short[0]} has fewer chips in than the others but isn't all-in")
         n.kind = "end"
-        pot = float(sum(s["total"]) + self.dead)
-        n.pay = Payout(np.array(s["active"]), np.array(s["total"]), [(tuple(ins), pot)])
+        n.pay = Payout(np.array(s["active"]), np.array(s["total"]), side_pots(s["total"], ins, self.dead))
         return n
 
     # ---- strategies ----
