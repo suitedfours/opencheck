@@ -59,8 +59,7 @@ python3 tests/test_symmetry.py
 - 2 to 6 players.
 - Spots that start at the beginning of the flop, turn or river. No preflop.
 - Dead money, like blinds from players who folded. No rake.
-- No side pots. Players who reach a showdown must have the same chips in, which always holds when stacks are
-  equal. A file that would need a side pot is refused.
+- Side pots: players who are all-in for different amounts.
 - With 3 or more players, it lists hand combinations explicitly and refuses a spot that needs more than 30
   million at one showdown. Wide 6-way ranges hit this limit.
 
@@ -116,7 +115,7 @@ One JSON document:
   - `{"player": p, "actions": [...], "children": [...]}`. Actions are `fold`, `check`, `call`, `bet X`,
     `raise X` or `allin`, where X is the player's total chips in on this street after the action.
   - `{"deal": child}`: the next board card. The subtree is the same for every card.
-  - `{"end": true}`: a fold or a showdown. The checker works out which and pays it.
+  - `{"end": true}`: a fold or a showdown. The checker works out which and pays it, side pots included.
 - **strategy**: one entry per decision node, numbered in preorder (a deal's child counted once). Each is an
   `[actions][hands]` array of probabilities. A node after k dealt cards is shaped `[52]*k + [actions, hands]`,
   indexed by the dealt cards. Big strategies can go in `strategy_file`: an `.npz` next to the JSON holding the
