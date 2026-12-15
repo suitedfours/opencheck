@@ -14,6 +14,29 @@ need.
 """
 import numpy as np
 
+_numpy = np
+
+
+def _xp():
+    """the array module the 3- and 4-player showdowns run on (numpy, or cupy after opencheck.four.use_gpu())"""
+    from . import four
+    return four.xp
+
+
+def _host(a):
+    return a.get() if hasattr(a, "get") else a
+
+
+def _dev(hl):
+    """the hand list's index tables on the current array module"""
+    xp = _xp()
+    key = xp.__name__
+    if getattr(hl, "_dev", (None,))[0] != key:
+        nb = hl.neighbours()
+        hl._dev = (key, {"nb": {k: xp.asarray(v) if xp is not np else v for k, v in nb.items()},
+                         "hc": xp.asarray(hl.hc), "cards": xp.asarray(hl.cards)})
+    return hl._dev[1]
+
 ENUM_LIMIT = 30_000_000      # largest explicit tuple list per (terminal, board, player); bigger spots are refused
 LEVEL_CHUNK = 64             # hero strength levels per batch of closed-form sums
 TUPLE_BATCH = 2 ** 20        # explicit tuples per batch of boards (each carries about 600 bytes of indices)
@@ -34,7 +57,7 @@ class Payout:
 
 def card_matrices(W, hc):
     """weights [B, H] -> symmetric [B, 52, 52], M[b, x, y] = weight of combo {x, y}"""
-    M = np.zeros((W.shape[0], 52, 52))
+    M = _xp().zeros((W.shape[0], 52, 52))
     M[:, hc[:, 0], hc[:, 1]] = W
     M[:, hc[:, 1], hc[:, 0]] = W
     return M
@@ -202,6 +225,11 @@ class Classes:
         cpt = np.where(nb["pt"] == H, 0, np.sign(lvp[:, nb["pt"]] - lo) + 1)
         self.tix = cz * (n * L * 52) + base[:, nb["owner"]] * 52 + nb["c"]          # intp: gathers don't convert
         self.kzp = (cz * 3 + cpt).astype(np.int8)
+        xp = _xp()
+        if xp is not np:                                # on the GPU: the tables live there
+            for key in ("lvl", "flat", "tix", "kzp"):
+                setattr(self, key, xp.asarray(getattr(self, key)))
+            self.card = [xp.asarray(x) for x in self.card]
 
     @classmethod
     def batches(cls, s, hl):
@@ -222,6 +250,7 @@ class Classes:
     def tables(self, W):
         """W [n, H] -> rc [3, n * L * 52]: per (board, level, card) the weight of hands holding the card that are
         weaker than, as strong as, stronger than the level; tt [3, n, L] the same over all hands"""
+        np = _xp()
         n, L = self.n, self.L
         M = n * L * 52
         w = W.ravel()
@@ -237,6 +266,7 @@ class Classes:
 
     def hero(self, rc, tt, W):
         """per hero, at its level: class sums over hands avoiding its cards [3, n, H], and at each of its cards"""
+        np = _xp()
         tv = np.take_along_axis(tt, self.lvl[None], 2)
         r1, r2 = rc[:, self.card[0]].reshape(tv.shape), rc[:, self.card[1]].reshape(tv.shape)
         t = tv - r1 - r2
@@ -257,17 +287,18 @@ def _values3(ro, R, players, pay):
             ks[p] = (q, K)
     if not ks:
         return out
-    nb = ro.hl.neighbours()
+    xp = _xp()
+    nb = _dev(ro.hl)["nb"]
     for rows, c in ro.classes():
         n = rows.stop - rows.start
-        Rb = R[rows]
+        Rb = xp.asarray(R[rows])
         one, two = {}, {}
         for q, _ in ks.values():
             for x in q:
                 if x not in one:
                     W = Rb[:, x]
                     rc, tt = c.tables(W)
-                    Wp = np.concatenate([W, np.zeros((n, 1))], 1)
+                    Wp = xp.concatenate([W, xp.zeros((n, 1))], 1)
                     one[x] = (W, rc, c.hero(rc, tt, W), Wp[:, nb["z"]], Wp[:, nb["pt"]], tt)
             pair = tuple(q)
             if pair not in two:
@@ -275,7 +306,7 @@ def _values3(ro, R, players, pay):
                 rc, tt = c.tables(W)
                 two[pair] = (W, c.hero(rc, tt, W), tt)
         for p, (q, K) in ks.items():
-            out[rows, p] = _classes3(c, one[q[0]], one[q[1]], two[tuple(q)], K, nb)
+            out[rows, p] = _host(_classes3(c, one[q[0]], one[q[1]], two[tuple(q)], xp.asarray(K), nb))
     return out
 
 
@@ -285,6 +316,7 @@ def _classes3(c, G, Hh, GH, K, nb):
     h, rh, (Ah, h1, h2), hz, hpt, _ = Hh
     gh, (Agh, gh1, gh2), tgh = GH
     n = len(g)
+    np = _xp()
     dK = np.diag(K)
     quad = lambda a, b: (a * np.tensordot(K, b, 1)).sum(0)
     diag = lambda a: np.tensordot(dK, a, 1)
@@ -296,20 +328,29 @@ def _classes3(c, G, Hh, GH, K, nb):
     O += 2 * diag(gh1 + gh2) - 4 * dK[1] * gh            # neighbours' own A(z) B(z) K[cz, cz]
     term = hz * RA.ravel()[c.tix]
     term += gz * (RB.ravel()[c.tix] - hpt * K.ravel()[c.kzp])
-    O[:, nb["heads"]] -= np.add.reduceat(term, nb["starts"], axis=1)
+    if np is _numpy:
+        O[:, nb["heads"]] -= np.add.reduceat(term, nb["starts"], axis=1)
+    else:
+        import cupyx
+        seg = np.zeros_like(O)
+        cupyx.scatter_add(seg, (slice(None), nb["owner"]), term)
+        O -= seg
     return quad(Ag, Ah) - diag(Agh) - O
 
 
 def _flat3(g, h, hl):
     """sum over x, y disjoint from each hand and each other of g(x) h(y), [N, H]"""
-    out = np.empty(g.shape)
+    np = _xp()
+    d = _dev(hl)
+    out = _numpy.empty(g.shape)
     step = max(1, SLOTS // 2704)
-    e1, e2 = hl.hc[:, 0], hl.hc[:, 1]
+    e1, e2 = d["hc"][:, 0], d["hc"][:, 1]
+    cards = d["cards"]
     for lo in range(0, len(g), step):
-        G, Hh = g[lo:lo + step], h[lo:lo + step]
+        G, Hh = np.asarray(g[lo:lo + step]), np.asarray(h[lo:lo + step])
         gh = G * Hh
-        rg, rh, rgh = G @ hl.cards, Hh @ hl.cards, gh @ hl.cards
-        Gm, Hm = card_matrices(G, hl.hc), card_matrices(Hh, hl.hc)
+        rg, rh, rgh = G @ cards, Hh @ cards, gh @ cards
+        Gm, Hm = card_matrices(G, d["hc"]), card_matrices(Hh, d["hc"])
         uH = np.einsum("nec,nc->ne", Hm, rg)
         uG = np.einsum("nec,nc->ne", Gm, rh)
         M = Gm @ Hm
@@ -321,7 +362,7 @@ def _flat3(g, h, hl):
         O -= (uH[:, e1] + uH[:, e2] - Hh * (rg[:, e1] + rg[:, e2]) + uG[:, e1] + uG[:, e2] - G * (rh[:, e1] + rh[:, e2])
               - M[:, e1, e2] - M[:, e2, e1])
         O += 2 * (rgh[:, e1] + rgh[:, e2] - 2 * gh)
-        out[lo:lo + step] = Tg * Th - Y - O
+        out[lo:lo + step] = _host(Tg * Th - Y - O)
     return out
 
 
