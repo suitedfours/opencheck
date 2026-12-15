@@ -32,6 +32,28 @@ class HandList:
         self.at = np.full(52 * 52, n)                      # card pair x * 52 + y -> hand index, n if not listed
         self.at[self.hc[:, 0] * 52 + self.hc[:, 1]] = np.arange(n)
         self.at[self.hc[:, 1] * 52 + self.hc[:, 0]] = np.arange(n)
+        self._nb = None
+        self.row_bytes = 0                                 # extra bytes per runout the showdown caches (3 players)
+
+    def neighbours(self):
+        """for each hand h = {e1, e2}, the other listed hands z that hold e1 or e2, flattened in order of h: owner
+        (h), z, c (z's other card), pt (index of the hand of h's other card and c, n if not listed), and the
+        start of each owner's run"""
+        if self._nb is None:
+            n, hc = self.n, self.hc
+            at = self.at.reshape(52, 52)
+            by_card = [np.nonzero((hc[:, 0] == e) | (hc[:, 1] == e))[0] for e in range(52)]
+            parts = []
+            for h in range(n):
+                for j in (0, 1):
+                    e, other = hc[h, j], hc[h, 1 - j]
+                    z = by_card[e][by_card[e] != h]
+                    c = np.where(hc[z, 1] == e, hc[z, 0], hc[z, 1])
+                    parts.append((np.full(len(z), h), z, c, at[other, c]))
+            owner, z, c, pt = (np.concatenate([p[i] for p in parts]).astype(np.int64) for i in range(4))
+            starts = np.flatnonzero(np.diff(owner, prepend=-1))
+            self._nb = dict(owner=owner, z=z, c=c, pt=pt, starts=starts, heads=owner[starts])
+        return self._nb
 
 
 def card(text):
