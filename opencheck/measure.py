@@ -16,7 +16,7 @@ class NumericError(Exception):
     pass
 
 
-def measure(game, best_response=False):
+def measure(game, best_response=False, jobs=1):
     g = game
     # an exported best response covers every runout, not one per suit class
     w = Walk(g, Symmetry.trivial(g.H) if best_response else g.symmetry, keep_best=best_response)
@@ -28,7 +28,7 @@ def measure(game, best_response=False):
     if not Z > 1e-12 * float(np.prod(totals)):
         from .game import FormatError
         raise FormatError("no deal where every player holds a hand from their range")
-    ev, br = w.run()
+    ev, br = w.run(jobs)
     EV = np.array([math.fsum(g.r0[p] * ev[p]) for p in range(g.k)]) / Z
     BR = np.array([math.fsum(g.r0[p] * br[p]) for p in range(g.k)]) / Z
     gain = BR - EV

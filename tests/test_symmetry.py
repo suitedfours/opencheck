@@ -1,5 +1,6 @@
 """Suit symmetry and chunked runouts against the plain walk: strategies made exactly symmetric on monotone boards
-(6 suit swaps), the gains with the swaps used, with every runout walked, and with runouts walked a few at a time."""
+(6 suit swaps), the gains with the swaps used, with every runout walked, with runouts walked a few at a time, and
+with the first deal's runouts split across processes."""
 import os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -43,10 +44,14 @@ def check(k, board, ranges, menu, seed):
     fast = g.check()
     g.symmetry = Symmetry.trivial(g.H)
     plain = g.check()
+    g.symmetry = Symmetry.find(g)
+    par = g.check(jobs=3)                       # the first deal's runouts in 3 processes, with the suit swaps
+    assert abs(par["node_sum_gap"]) < 1e-9
+    g.symmetry = Symmetry.trivial(g.H)
     budget, runouts.ROW_BUDGET = runouts.ROW_BUDGET, g.H * 8 * runouts.TABLES * 7      # 7 runouts a chunk
     chunked = g.check()                         # also checks that node gains still add up to each player's gain
     runouts.ROW_BUDGET = budget
-    return max(abs(x - y) for r in (plain, chunked) for x, y in zip(fast["gain_chips"], r["gain_chips"])) / g.pot
+    return max(abs(x - y) for r in (plain, chunked, par) for x, y in zip(fast["gain_chips"], r["gain_chips"])) / g.pot
 
 
 worst = max(check(2, "Kh8h4h", ["AA,KK,QQ,AK,AQs,JTs,98s", "TT,99,AJ,KQ,QJs,76s"], [[[0.5], [], 1], [[0.66], [], 1], [[], [], 1]], 1),
