@@ -46,7 +46,7 @@ def spot_key(doc):
 def run(path, args):
     t0 = time.perf_counter()
     g, doc = load(path, args.adapter)
-    r = g.check(best_response=bool(args.best_response), jobs=args.jobs)
+    r = g.check(best_response=bool(args.best_response), jobs=args.jobs, progress=not args.quiet)
     best = r.pop("_best", None)
     if args.exact:
         EV, BR = exact(g)
@@ -118,6 +118,7 @@ def main(argv=None):
     ap.add_argument("--exact", action="store_true", help="also compute in exact rationals (small spots only)")
     ap.add_argument("--jobs", type=int, default=1,
                     help="walk the first deal's runouts in this many processes (Linux and macOS; not with --best-response)")
+    ap.add_argument("--quiet", action="store_true", help="no progress lines on stderr")
     ap.add_argument("--gpu", action="store_true", help="run the 4-player showdown on the GPU (needs CuPy)")
     ap.add_argument("--from", dest="adapter", default="opencheck", help="read the files with this adapter")
     a = ap.parse_args(argv)
