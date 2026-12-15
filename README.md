@@ -60,6 +60,8 @@ More options:
 - `--best-response br.npz` saves each player's counter-strategy: `s<node>` holds the best action per runout and
   hand, -1 where no runout goes.
 - `--exact` also works the answer out in exact fractions and prints the difference. It's for small spots only.
+- `--jobs N` walks the runouts of the first card dealt (the turn of a flop spot, the river of a turn spot) in N
+  processes, one card at a time. Linux and macOS.
 
 The tests check the hand evaluator against every 5-card hand, the showdown math and a preflop all-in against brute
 force, the float64 result against exact fractions, the suit shortcuts against walking every runout, and that bad

@@ -30,6 +30,7 @@ class Walk:
         self.loss = np.zeros(game.ndec)              # chips (times Z) each decision node's player gains there
         self.rows = {}                               # cards dealt -> {deal node: runouts walked under it}
         self.best = {} if keep_best else None        # node id -> [(dealt [N, d], best action [N, H])]
+        self.pre = {}                                # first deal node -> pieces walked in other processes
 
     def reach(self):
         return (self.g.r0 * self.root.live[0])[None]
@@ -44,9 +45,53 @@ class Walk:
             out[p] = values(self.root, R, hero, Payout(np.eye(k, dtype=bool)[p], np.zeros(k), [((p,), 1.0)]))[0, p]
         return out
 
-    def run(self):
+    def run(self, jobs=1):
+        self.pre = self._parallel(jobs) if jobs > 1 else {}
         ev, br = self._walk(self.g.root, self.root, self.reach(), np.ones(1))
         return ev[0], br[0]
+
+    # ---- parallel: the runouts of the first deal split across processes ----
+    def _firsts(self, n, R, out):
+        """the first deal nodes under n, with the reach there; reach doesn't depend on values, so it can be found
+        before anything below is walked"""
+        if n.kind == "deal":
+            out.append((n, R))
+        elif n.kind == "dec":
+            sig = strategy_rows(self.g.strat[n.id], self.root.dealt)
+            for a, child in enumerate(n.kids):
+                Ra = R.copy()
+                Ra[:, n.player] *= sig[:, a]
+                self._firsts(child, Ra, out)
+        return out
+
+    def _parallel(self, jobs):
+        """walk every first deal's subtrees one group of first cards at a time in a pool of processes: {id(deal
+        node): [(row slice, ev, br)]}. Each piece is the walk the serial code would do on those rows; the deal node
+        then adds them up in row order."""
+        import multiprocessing as mp
+        global _WALK
+        firsts = self._firsts(self.g.root, self.reach(), [])
+        if self.best is not None or not firsts:
+            return {}
+        _WALK = (self, firsts)
+        tasks = []
+        for m in sorted({n.m for n, _ in firsts}):
+            d = self.root.next(m)
+            tasks += [(m, lo, lo + 1) for lo in range(len(d))]
+        with mp.get_context("fork").Pool(jobs) as pool:
+            done = pool.map(_piece, tasks, chunksize=1)
+        pre = {}
+        for (m, lo, hi), (vals, loss, rows, dev) in zip(tasks, done):
+            self.loss += loss
+            self.g.sum_dev = max(self.g.sum_dev, dev)
+            for depth, counts in rows.items():
+                per = self.rows.setdefault(depth, {})
+                for key, x in counts.items():
+                    per[key] = per.get(key, 0) + x
+            for key, e, b in vals:
+                pre.setdefault(key, []).append((slice(lo, hi), e, b))
+        _WALK = None
+        return pre
 
     def _walk(self, n, ro, R, w):
         """w [N]: what each row stands for, in chance probability times the runouts it represents"""
@@ -58,8 +103,13 @@ class Walk:
             d = ro.next(n.m)
             left = comb(d.unseen - 2 * k, n.m)
             per_node = self.rows.setdefault(n.depth + n.m, {})
-            per_node[id(n)] = per_node.get(id(n), 0) + len(d)
             ev, br = np.zeros_like(R), np.zeros_like(R)
+            if id(n) in self.pre:
+                for sl, e, b in self.pre[id(n)]:
+                    d.add(ev, e, sl)
+                    d.add(br, b, sl)
+                return d.symmetrize(ev) / left, d.symmetrize(br) / left
+            per_node[id(n)] = per_node.get(id(n), 0) + len(d)
             for child, sl in d.chunks():
                 par = d.parent[sl]
                 e, b = self._walk(n.child, child, R[par] * child.live[:, None, :], w[par] * d.orbit[sl] / left)
@@ -90,3 +140,29 @@ class Walk:
         if self.best is not None:
             self.best.setdefault(n.id, []).append((ro.dealt, arg))
         return ev, br
+
+
+_WALK = None                    # (walk, first deals) set before the pool forks, so workers inherit it
+
+
+def _piece(task):
+    """one group of first cards: every first deal node's subtree on those rows"""
+    m, lo, hi = task
+    w, firsts = _WALK
+    k = w.g.k
+    w.loss = np.zeros(w.g.ndec)
+    w.rows, w.pre, w.g.sum_dev = {}, {}, 0.0
+    d = w.root.next(m)
+    sl = slice(lo, hi)
+    child = d.make(sl)
+    left = comb(d.unseen - 2 * k, m)
+    par = d.parent[sl]
+    vals = []
+    for n, R in firsts:
+        if n.m != m:
+            continue
+        per = w.rows.setdefault(n.depth + n.m, {})
+        per[id(n)] = per.get(id(n), 0) + hi - lo
+        e, b = w._walk(n.child, child, R[par] * child.live[:, None, :], d.orbit[sl] / left)
+        vals.append((id(n), e, b))
+    return vals, w.loss, w.rows, w.g.sum_dev
