@@ -87,7 +87,7 @@ def check(k, board, ranges, menu, seed, symmetric=False):
         worst = 0.0
         for jobs in (1, 3):
             g, _ = load(os.path.join(tmp, "spot.json"))
-            got = g.check(jobs=jobs)
+            got = g.check(jobs=jobs, progress=True)          # progress lines on stderr: they must not change anything
             worst = max(worst, max(abs(x - y) for key in ("ev", "br", "gain_chips")
                                    for x, y in zip(want[key], got[key])) / g.pot)
             assert 0 < got["strategy_sum_dev"] <= want["strategy_sum_dev"] + 1e-12     # rows of cards never dealt aren't read

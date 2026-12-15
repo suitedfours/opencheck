@@ -293,10 +293,11 @@ class Game:
             for c in n.kids:
                 yield from self.decisions(c)
 
-    def check(self, best_response=False, jobs=1):
-        """jobs > 1: the runouts of the first deal are walked in that many processes (not with best_response)"""
+    def check(self, best_response=False, jobs=1, progress=False):
+        """jobs > 1: the runouts of the first deal are walked in that many processes (not with best_response);
+        progress: a line on stderr every 10 s with the first deal's runouts done, elapsed time and ETA"""
         from .measure import measure
-        return measure(self, best_response, jobs)
+        return measure(self, best_response, jobs, progress)
 
 
 def load(path, adapter="opencheck"):

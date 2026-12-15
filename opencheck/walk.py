@@ -4,6 +4,8 @@ hand under the file's strategies (ev) and under a best response to the others (b
 Along the way it records, at each decision node of player p, how much p's best response gains there over p's
 own strategy with the best response played below: sum over hands of p's reach times (max_a b_a - sum_a s_a b_a).
 These local losses add up to p's whole gain, so they say where it comes from."""
+import sys
+import time
 from math import comb
 
 import numpy as np
@@ -33,6 +35,7 @@ class Walk:
         self.pre = {}                                # first deal node -> pieces walked in other processes
         self.done = {}                               # terminal -> values worked out with the rest of its street
         self._final = {}
+        self.progress = None                         # a Progress, to report the first deal's runouts as they finish
 
     def reach(self):
         return (self.g.r0 * self.root.live[0])[None]
@@ -48,6 +51,9 @@ class Walk:
         return out
 
     def run(self, jobs=1):
+        if self.progress is not None:
+            firsts = self._firsts(self.g.root, self.reach(), [])
+            self.progress.total = sum(len(self.root.next(n.m)) for n, _ in firsts)
         self.pre = self._parallel(jobs) if jobs > 1 else {}
         self._street(self.g.root, self.root, self.reach())
         ev, br = self._walk(self.g.root, self.root, self.reach(), np.ones(1))
@@ -115,7 +121,11 @@ class Walk:
             d = self.root.next(m)
             tasks += [(m, lo, lo + 1) for lo in range(len(d))]
         with mp.get_context("fork").Pool(jobs) as pool:
-            done = pool.map(_piece, tasks, chunksize=1)
+            done = []
+            for (m, lo, hi), piece in zip(tasks, pool.imap(_piece, tasks, chunksize=1)):
+                done.append(piece)
+                if self.progress is not None:
+                    self.progress.add(sum(hi - lo for n, _ in firsts if n.m == m))
         pre = {}
         for (m, lo, hi), (vals, loss, rows, dev) in zip(tasks, done):
             self.loss += loss
@@ -155,6 +165,8 @@ class Walk:
                 e, b = self._walk(n.child, child, Rc, w[par] * d.orbit[sl] / left)
                 d.add(ev, e, sl)
                 d.add(br, b, sl)
+                if self.progress is not None and n.depth == 0:
+                    self.progress.add(len(child))
             return d.symmetrize(ev) / left, d.symmetrize(br) / left
         p = n.player
         sig = strategy_rows(self.g.strat[n.id], ro.dealt)
@@ -180,6 +192,31 @@ class Walk:
         if self.best is not None:
             self.best.setdefault(n.id, []).append((ro.dealt, arg))
         return ev, br
+
+
+class Progress:
+    """one stderr line at most every `every` seconds: the first deal's runouts walked so far (under every first
+    deal node), elapsed time and a linear ETA"""
+
+    def __init__(self, every=10.0, out=None):
+        self.total, self.done, self.every, self.out = 0, 0, every, out or sys.stderr
+        self.t0 = self.last = time.perf_counter()
+
+    def add(self, n):
+        self.done += n
+        now = time.perf_counter()
+        if now - self.last < self.every and self.done < self.total:
+            return
+        self.last = now
+        el = now - self.t0
+        eta = el / self.done * (self.total - self.done) if self.done else 0.0
+        print(f"progress: {self.done}/{self.total} first-deal runouts, {_hms(el)} elapsed, ETA {_hms(eta)}",
+              file=self.out, flush=True)
+
+
+def _hms(s):
+    s = int(round(s))
+    return f"{s // 3600}h{s // 60 % 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
 
 
 STREET_BUDGET = 2 ** 29         # bytes of terminal reaches a 4-player street keeps at once
