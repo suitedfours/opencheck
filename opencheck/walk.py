@@ -23,6 +23,8 @@ def strategy_rows(raw, dealt):
 class Walk:
     def __init__(self, game, symmetry, keep_best=False):
         self.g = game
+        if game.k == 3:
+            game.hl.row_bytes = 9 * len(game.hl.neighbours()["z"])      # the 3-player showdown's slot indices
         self.root = Runouts(game.board, np.zeros((1, 0), dtype=np.int64), (), game.hl, symmetry)
         self.hero = game.r0 > 0
         self.loss = np.zeros(game.ndec)              # chips (times Z) each decision node's player gains there

@@ -11,7 +11,7 @@ import numpy as np
 
 from .cards import COMBOS, combo_id
 from .evaluator import strength
-from .showdown import Ranked
+from .showdown import Classes, Ranked
 
 SUIT_PERMS = [np.array([c // 4 * 4 + perm[c % 4] for c in range(52)]) for perm in itertools.permutations(range(4))]
 
@@ -104,7 +104,7 @@ class Runouts:
         on[np.arange(len(dealt))[:, None], dealt] = True
         self.on = on
         self.live = ~(on[:, self.hc[:, 0]] | on[:, self.hc[:, 1]])           # [N, H]
-        self._next, self._s, self._ranked = {}, None, None
+        self._next, self._s, self._ranked, self._classes = {}, None, None, None
 
     def __len__(self):
         return len(self.dealt)
@@ -121,6 +121,12 @@ class Runouts:
         if self._ranked is None:
             self._ranked = Ranked(self.strength(), self.hc)
         return self._ranked
+
+    def classes(self):
+        """the 3-player showdown's per-board tables, in batches of rows"""
+        if self._classes is None:
+            self._classes = Classes.batches(self.strength(), self.hl)
+        return self._classes
 
     def stabilizer(self, i):
         """indices of the permutations that map row i's runout onto itself"""
@@ -159,7 +165,7 @@ class Deal:
         self.parent = np.concatenate(parent)
         self.orbit = np.concatenate(orbit).astype(np.float64)
         self.groups = ro.groups + (m,)
-        rows = max(1, ROW_BUDGET // (ro.hl.n * 8 * TABLES))
+        rows = max(1, ROW_BUDGET // (ro.hl.n * 8 * TABLES + ro.hl.row_bytes))
         self.cuts = list(range(0, len(self.dealt), rows)) + [len(self.dealt)]
         self._child, self._strengths = None, {}
         self.symmetric = not all(len(s) == 1 for s in self.stab)
