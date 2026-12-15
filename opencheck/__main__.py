@@ -118,8 +118,12 @@ def main(argv=None):
     ap.add_argument("--exact", action="store_true", help="also compute in exact rationals (small spots only)")
     ap.add_argument("--jobs", type=int, default=1,
                     help="walk the first deal's runouts in this many processes (Linux and macOS; not with --best-response)")
+    ap.add_argument("--gpu", action="store_true", help="run the 4-player showdown on the GPU (needs CuPy)")
     ap.add_argument("--from", dest="adapter", default="opencheck", help="read the files with this adapter")
     a = ap.parse_args(argv)
+    if a.gpu:
+        from .four import use_gpu
+        use_gpu()
     if a.best_response and len(a.files) > 1:
         ap.error("--best-response takes one file")
     results, key = [], None

@@ -25,6 +25,20 @@ Every product is updated exactly with rank-2 steps, so the sweep costs a few 52-
 terminals of a street, every player and every term, are separate problems swept together."""
 import numpy as np
 
+xp = np                                     # the array module the sweep runs on: numpy, or cupy after use_gpu()
+
+
+def use_gpu():
+    """run the 4-player showdown on the GPU through CuPy (same code, same float64 arithmetic)"""
+    global xp, BATCH
+    import cupy
+    xp, BATCH = cupy, 2 ** 16
+
+
+def host(a):
+    return a.get() if hasattr(a, "get") else a
+
+
 G2 = ((0.5, 0.5 - 3 ** 0.5 / 6), (0.5, 0.5 + 3 ** 0.5 / 6))
 
 
@@ -55,9 +69,9 @@ class State:
         self.AC, self.AB, self.BC = A @ C, A @ B, B @ C
         self.ra, self.rb, self.rc = A.sum(2), B.sum(2), C.sum(2)
         self.rab, self.rac, self.rbc, self.rabc = (A * B).sum(2), (A * C).sum(2), (B * C).sum(2), (A * B * C).sum(2)
-        self.Arc = np.einsum("npq,nq->np", A, self.rc)
-        self.Brc = np.einsum("npq,nq->np", B, self.rc)
-        self.Crb = np.einsum("npq,nq->np", C, self.rb)
+        self.Arc = xp.einsum("npq,nq->np", A, self.rc)
+        self.Brc = xp.einsum("npq,nq->np", B, self.rc)
+        self.Crb = xp.einsum("npq,nq->np", C, self.rb)
         self.tri = (A * self.BC).sum((1, 2))
 
     def add_a(self, i, p, q, al):
@@ -82,7 +96,7 @@ class State:
         self.rab[i, p] += be * apq; self.rab[i, q] += be * apq
         self.rbc[i, p] += be * cpq; self.rbc[i, q] += be * cpq
         self.rabc[i, p] += be * apq * cpq; self.rabc[i, q] += be * apq * cpq
-        self.tri[i] += be * (np.einsum("ij,ij->i", A[i, p], C[i, q]) + np.einsum("ij,ij->i", A[i, q], C[i, p]))
+        self.tri[i] += be * (xp.einsum("ij,ij->i", A[i, p], C[i, q]) + xp.einsum("ij,ij->i", A[i, q], C[i, p]))
         self.AB[i, :, p] += b2 * A[i, :, q]; self.AB[i, :, q] += b2 * A[i, :, p]
         self.BC[i, p] += b2 * C[i, q]; self.BC[i, q] += b2 * C[i, p]
         self.Brc[i, p] += be * self.rc[i, q]; self.Brc[i, q] += be * self.rc[i, p]
@@ -97,7 +111,7 @@ class State:
         self.rac[i, p] += ga * apq; self.rac[i, q] += ga * apq
         self.rbc[i, p] += ga * bpq; self.rbc[i, q] += ga * bpq
         self.rabc[i, p] += ga * apq * bpq; self.rabc[i, q] += ga * apq * bpq
-        self.tri[i] += ga * (np.einsum("ij,ij->i", A[i, :, p], B[i, :, q]) + np.einsum("ij,ij->i", A[i, :, q], B[i, :, p]))
+        self.tri[i] += ga * (xp.einsum("ij,ij->i", A[i, :, p], B[i, :, q]) + xp.einsum("ij,ij->i", A[i, :, q], B[i, :, p]))
         self.AC[i, :, p] += g2 * A[i, :, q]; self.AC[i, :, q] += g2 * A[i, :, p]
         self.BC[i, :, p] += g2 * B[i, :, q]; self.BC[i, :, q] += g2 * B[i, :, p]
         self.Arc[i] += g2 * (A[i, :, p] + A[i, :, q])
@@ -108,13 +122,13 @@ class State:
     def read(self, i, e1, e2):
         """F_h for heroes {e1, e2} in problems i"""
         m = len(i)
-        k = np.arange(m)
-        d = np.ones((m, 52))
+        k = xp.arange(m)
+        d = xp.ones((m, 52))
         d[k, e1] = 0
         d[k, e2] = 0
         col = lambda M, e: M[i, :, e]
         row = lambda M, e: M[i, e, :]
-        dot = lambda u, v: np.einsum("ij,ij->i", u, v)
+        dot = lambda u, v: xp.einsum("ij,ij->i", u, v)
         y = lambda v, e: v[k, e]
         x = lambda v, e: v[k, e][:, None]
         a1, a2, b1, b2 = col(self.A, e1), col(self.A, e2), col(self.B, e1), col(self.B, e2)
@@ -142,12 +156,12 @@ class State:
                + y(c2, e1) * (dot(a1, b2) + dot(a2, b1)))
         conf = lambda r1, r2, T: dot(r1, r2) - T
         return (Ta * Tb * Tc - (Tc * conf(ra, rb, Tab) + Tb * conf(ra, rc, Tac) + Ta * conf(rb, rc, Tbc))
-                + 2 * np.einsum("ij,ij,ij->i", ra, rb, rc) + dot(rb, Arc) + dot(ra, Brc) + dot(ra, Crb)
+                + 2 * xp.einsum("ij,ij,ij->i", ra, rb, rc) + dot(rb, Arc) + dot(ra, Brc) + dot(ra, Crb)
                 - 2 * (dot(rab, rc) + dot(rac, rb) + dot(rbc, ra)) + 4 * tabc - tri)
 
 
 def card_matrix(W, hc):
-    M = np.zeros((W.shape[0], 52, 52))
+    M = xp.zeros((W.shape[0], 52, 52))
     M[:, hc[:, 0], hc[:, 1]] = W
     M[:, hc[:, 1], hc[:, 0]] = W
     return M
@@ -165,21 +179,22 @@ class Levels:
         lv = np.cumsum(new, 1) - 1
         pos = np.arange(H)[None] - np.maximum.accumulate(np.where(new, np.arange(H), 0), 1)
         self.n, self.H = n, H
-        self.steps = []                     # per level: (boards, hands, position in the level's run)
+        self.steps = []                     # per level: ([(boards, hands) for each position in the run], all of it)
         for l in range(int(lv.max()) + 1):
             b, j = np.nonzero(lv == l)
-            self.steps.append((b, order[b, j], pos[b, j]))
+            hand, ps = order[b, j], pos[b, j]
+            self.steps.append(([(b[ps == r], hand[ps == r]) for r in range(int(ps.max()) + 1)], (b, hand)))
 
 
 BATCH = 2 ** 11                             # problem-board pairs swept at once (each holds six 52 x 52 matrices)
+READS = 2 ** 19                             # heroes read at once (each read keeps ~30 52-long vectors)
 
 
 def values4(levels, hc, Rs, pays, heroes):
     """terminal values for 4 players at several terminals on the same boards: Rs [T][n, 4, H] reaches, pays [T],
-    heroes [T][n, 4, H] -> [T][n, 4, H]. levels() gives the boards' Levels (only asked for when a pot is
+    heroes [T][n, 4, H] -> [T][n, 4, H] (numpy). levels() gives the boards' Levels (only asked for when a pot is
     contested)"""
     n, _, H = Rs[0].shape
-    outs = [np.zeros((n, 4, H)) for _ in Rs]
     flat, swept = [], {1: [], 2: [], 3: []}
     for t, (R, pay, hero) in enumerate(zip(Rs, pays, heroes)):
         for p in range(4):
@@ -191,47 +206,56 @@ def values4(levels, hc, Rs, pays, heroes):
                 qq, tt = [q[j] for j in order], [th[j] for j in order]
                 nt = sum(x is not None for x in tt)
                 (flat if nt == 0 else swept[nt]).append((t, p, qq, tt, lam))
-    per = max(1, BATCH // n)
+    dR = [xp.asarray(R) for R in Rs]
+    dhc = xp.asarray(hc)
+    outs = [xp.zeros((n, 4, H)) for _ in Rs]
+    per = max(1, min(BATCH // n, READS // (n * H)))
     for lo in range(0, len(flat), per):                 # no pot contested: one read of every hero, no sweep
         part = flat[lo:lo + per]
-        st = State(*[np.concatenate([card_matrix(Rs[t][:, qq[j]], hc) for t, p, qq, tt, lam in part]) for j in range(3)])
+        st = State(*[xp.concatenate([card_matrix(dR[t][:, qq[j]], dhc) for t, p, qq, tt, lam in part]) for j in range(3)])
         m = len(part) * n
-        v = st.read(np.repeat(np.arange(m), H), np.tile(hc[:, 0], m), np.tile(hc[:, 1], m)).reshape(len(part), n, H)
+        v = st.read(xp.repeat(xp.arange(m), H), xp.tile(dhc[:, 0], m), xp.tile(dhc[:, 1], m)).reshape(len(part), n, H)
         for k, (t, p, qq, tt, lam) in enumerate(part):
             outs[t][:, p] += lam * v[k]
+    per = max(1, BATCH // n)
     for nt, probs in swept.items():
         if not probs:
             continue
         lev = levels()
-        per = max(1, BATCH // n)
         for lo in range(0, len(probs), per):
-            _sweep(lev, hc, Rs, probs[lo:lo + per], nt, outs)
-    return outs
+            _sweep(lev, dhc, dR, probs[lo:lo + per], nt, outs)
+    return [host(o) for o in outs]
 
 
 def _sweep(lev, hc, Rs, probs, nt, outs):
     n, H = lev.n, lev.H
     P = len(probs)
-    mats = [np.concatenate([card_matrix(Rs[t][:, qq[j]], hc) if j >= nt else np.zeros((n, 52, 52))
+    mats = [xp.concatenate([card_matrix(Rs[t][:, qq[j]], hc) if j >= nt else xp.zeros((n, 52, 52))
                             for t, p, qq, tt, lam in probs]) for j in range(3)]
     st = State(*mats)
-    W = [np.concatenate([Rs[t][:, qq[j]] for t, p, qq, tt, lam in probs]) for j in range(nt)]
-    sv = np.repeat([tt[0] for t, p, qq, tt, lam in probs], n)
-    lam = np.repeat([x[4] for x in probs], n)
-    adds = (st.add_a, st.add_b, st.add_c)[:nt]
-    for b, hand, pos in lev.steps:
-        pb = (np.arange(P)[:, None] * n + b[None]).ravel()
-        ph = np.tile(hand, P)
-        pp = np.tile(pos, P)
-        for first in (True, False):
-            f = sv if first else 1 - sv
-            for r in range(int(pos.max()) + 1):
-                sel = pp == r
-                i, h = pb[sel], ph[sel]
-                for add, w in zip(adds, W):
-                    add(i, hc[h, 0], hc[h, 1], f[i] * w[i, h])
-            if first:
-                v = lam[pb] * st.read(pb, hc[ph, 0], hc[ph, 1])
-                for k, (t, p, qq, tt, _) in enumerate(probs):
-                    s = slice(k * len(b), (k + 1) * len(b))
-                    outs[t][b, p, hand] += v[s]
+    W = [xp.concatenate([Rs[t][:, qq[j]] for t, p, qq, tt, lam in probs]) for j in range(nt)]
+    sv = xp.asarray(np.repeat([tt[0] for t, p, qq, tt, lam in probs], n))
+    if xp is not np:                                    # two fused kernels per strength level on the GPU
+        from . import fourgpu
+        if getattr(lev, "plan", None) is None:
+            lev.plan = fourgpu.Plan(lev, host(hc))
+        V = fourgpu.sweep(st, lev.plan, n, H, nt, W, sv, P)
+    else:
+        adds = (st.add_a, st.add_b, st.add_c)[:nt]
+        V = xp.zeros(P * n * H)
+        tile = lambda b: (np.arange(P)[:, None] * n + b[None]).ravel()
+        for runs, (b, hand) in lev.steps:
+            plan = [(tile(rb), np.tile(rh, P)) for rb, rh in runs]
+            for first in (True, False):
+                f = sv if first else 1 - sv
+                for i, h in plan:
+                    fi = f[i]
+                    p_, q_ = hc[h, 0], hc[h, 1]
+                    for add, w in zip(adds, W):
+                        add(i, p_, q_, fi * w[i, h])
+                if first:
+                    pb, ph = tile(b), np.tile(hand, P)
+                    V[pb * H + ph] += st.read(pb, hc[ph, 0], hc[ph, 1])
+    V = V.reshape(P, n, H)
+    for k, (t, p, qq, tt, lam) in enumerate(probs):
+        outs[t][:, p] += lam * V[k]
