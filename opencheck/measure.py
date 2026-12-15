@@ -16,10 +16,13 @@ class NumericError(Exception):
     pass
 
 
-def measure(game, best_response=False, jobs=1):
+def measure(game, best_response=False, jobs=1, progress=False):
     g = game
     # an exported best response covers every runout, not one per suit class
     w = Walk(g, Symmetry.trivial(g.H) if best_response else g.symmetry, keep_best=best_response)
+    if progress:
+        from .walk import Progress
+        w.progress = Progress()
     # with --gpu and jobs > 1 the processes fork before this process first touches the GPU (CUDA can't be used in
     # a child forked after the parent set it up), so the walk goes first there
     from . import four
