@@ -20,6 +20,12 @@ def measure(game, best_response=False, jobs=1):
     g = game
     # an exported best response covers every runout, not one per suit class
     w = Walk(g, Symmetry.trivial(g.H) if best_response else g.symmetry, keep_best=best_response)
+    # with --gpu and jobs > 1 the processes fork before this process first touches the GPU (CUDA can't be used in
+    # a child forked after the parent set it up), so the walk goes first there
+    from . import four
+    late = jobs > 1 and four.xp is not np
+    if late:
+        ev, br = w.run(jobs)
     weights = w.hand_weights()
     Z = math.fsum(g.r0[0] * weights[0])
     # Z comes out of inclusion-exclusion, so "no possible deal" shows up as rounding noise around 0: compare it with
@@ -28,7 +34,8 @@ def measure(game, best_response=False, jobs=1):
     if not Z > 1e-12 * float(np.prod(totals)):
         from .game import FormatError
         raise FormatError("no deal where every player holds a hand from their range")
-    ev, br = w.run(jobs)
+    if not late:
+        ev, br = w.run(jobs)
     EV = np.array([math.fsum(g.r0[p] * ev[p]) for p in range(g.k)]) / Z
     BR = np.array([math.fsum(g.r0[p] * br[p]) for p in range(g.k)]) / Z
     gain = BR - EV
