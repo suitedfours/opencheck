@@ -17,6 +17,7 @@ import numpy as np
 ENUM_LIMIT = 30_000_000      # largest explicit tuple list per (terminal, board, player); bigger spots are refused
 LEVEL_CHUNK = 64             # hero strength levels per batch of closed-form sums
 TUPLE_BATCH = 2 ** 20        # explicit tuples per batch of boards (each carries about 600 bytes of indices)
+LAZY_CAP = 2 ** 22           # most rows-of-G entries gathered at once, 16 bytes each with their indices
 
 
 class TooBig(Exception):
@@ -159,7 +160,7 @@ class Pair:
     gF(e) = sum_{e' in F} G[e, e'] and X_F is the F x F block sum of G o H / 2 - G H.
 
     X_F is either precomputed per batch entry (52^3 each) or summed per tuple from the rows of G and H at F
-    (52 f each), whichever is cheaper for the tuple count at hand."""
+    (52 f each), whichever is cheaper for the tuple count at hand, as long as those rows fit in LAZY_CAP."""
 
     def __init__(self, g, h, ntuples, f):
         self.g, self.h = g, h
@@ -172,7 +173,7 @@ class Pair:
         self.c0 = gh.sum(1) - (g.r * h.r).sum(1)
         self.B = max(g.B, h.B)
         self.z = np.broadcast_to(u - q, (self.B, 52)).ravel()
-        self.lazy = ntuples * (f + 1) < self.B * 2704
+        self.lazy = ntuples * (f + 1) < self.B * 2704 and ntuples * f * 52 <= LAZY_CAP
         if not self.lazy:
             G, H = g.G(), h.G()
             X = 0.5 * G * H - G @ H
