@@ -31,6 +31,8 @@ class Walk:
         self.rows = {}                               # cards dealt -> {deal node: runouts walked under it}
         self.best = {} if keep_best else None        # node id -> [(dealt [N, d], best action [N, H])]
         self.pre = {}                                # first deal node -> pieces walked in other processes
+        self.done = {}                               # terminal -> values worked out with the rest of its street
+        self._final = {}
 
     def reach(self):
         return (self.g.r0 * self.root.live[0])[None]
@@ -47,8 +49,42 @@ class Walk:
 
     def run(self, jobs=1):
         self.pre = self._parallel(jobs) if jobs > 1 else {}
+        self._street(self.g.root, self.root, self.reach())
         ev, br = self._walk(self.g.root, self.root, self.reach(), np.ones(1))
         return ev[0], br[0]
+
+    # ---- a street's terminals together ----
+    def is_final(self, n):
+        """no card is dealt anywhere under n"""
+        if id(n) not in self._final:
+            self._final[id(n)] = n.kind == "end" or (n.kind == "dec" and all(self.is_final(c) for c in n.kids))
+        return self._final[id(n)]
+
+    def _street(self, n, ro, R):
+        """4 players: when no card is dealt under n, work out every terminal's values in one batch (the reach at a
+        terminal doesn't depend on values) and keep them for the walk"""
+        if self.g.k != 4 or n.kind != "dec" or not self.is_final(n):
+            return
+        ends = []
+
+        def reach(m, Rm):
+            if m.kind == "end":
+                ends.append((m, Rm))
+                return
+            sig = strategy_rows(self.g.strat[m.id], ro.dealt)
+            for a, c in enumerate(m.kids):
+                Ra = Rm.copy()
+                Ra[:, m.player] *= sig[:, a]
+                reach(c, Ra)
+        reach(n, R)
+        from .four import values4
+        hero = self.hero[None] & ro.live[:, None, :]
+        step = max(1, STREET_BUDGET // max(1, R.nbytes))
+        for lo in range(0, len(ends), step):
+            part = ends[lo:lo + step]
+            vals = values4(ro.levels, ro.hc, [x[1] for x in part], [x[0].pay for x in part], [hero] * len(part))
+            for (m, _), v in zip(part, vals):
+                self.done[id(m)] = np.where(hero, v, 0.0)
 
     # ---- parallel: the runouts of the first deal split across processes ----
     def _firsts(self, n, R, out):
@@ -97,7 +133,9 @@ class Walk:
         """w [N]: what each row stands for, in chance probability times the runouts it represents"""
         k = self.g.k
         if n.kind == "end":
-            v = values(ro, R, self.hero[None] & ro.live[:, None, :], n.pay)
+            v = self.done.pop(id(n), None)
+            if v is None:
+                v = values(ro, R, self.hero[None] & ro.live[:, None, :], n.pay)
             return v, v
         if n.kind == "deal":
             d = ro.next(n.m)
@@ -112,7 +150,9 @@ class Walk:
             per_node[id(n)] = per_node.get(id(n), 0) + len(d)
             for child, sl in d.chunks():
                 par = d.parent[sl]
-                e, b = self._walk(n.child, child, R[par] * child.live[:, None, :], w[par] * d.orbit[sl] / left)
+                Rc = R[par] * child.live[:, None, :]
+                self._street(n.child, child, Rc)
+                e, b = self._walk(n.child, child, Rc, w[par] * d.orbit[sl] / left)
                 d.add(ev, e, sl)
                 d.add(br, b, sl)
             return d.symmetrize(ev) / left, d.symmetrize(br) / left
@@ -142,6 +182,7 @@ class Walk:
         return ev, br
 
 
+STREET_BUDGET = 2 ** 29         # bytes of terminal reaches a 4-player street keeps at once
 _WALK = None                    # (walk, first deals) set before the pool forks, so workers inherit it
 
 
@@ -163,6 +204,8 @@ def _piece(task):
             continue
         per = w.rows.setdefault(n.depth + n.m, {})
         per[id(n)] = per.get(id(n), 0) + hi - lo
-        e, b = w._walk(n.child, child, R[par] * child.live[:, None, :], d.orbit[sl] / left)
+        Rc = R[par] * child.live[:, None, :]
+        w._street(n.child, child, Rc)
+        e, b = w._walk(n.child, child, Rc, d.orbit[sl] / left)
         vals.append((id(n), e, b))
     return vals, w.loss, w.rows, w.g.sum_dev
