@@ -104,7 +104,7 @@ class Runouts:
         on[np.arange(len(dealt))[:, None], dealt] = True
         self.on = on
         self.live = ~(on[:, self.hc[:, 0]] | on[:, self.hc[:, 1]])           # [N, H]
-        self._next, self._s, self._ranked, self._classes = {}, None, None, None
+        self._next, self._s, self._ranked, self._classes, self._levels = {}, None, None, None, None
 
     def __len__(self):
         return len(self.dealt)
@@ -121,6 +121,13 @@ class Runouts:
         if self._ranked is None:
             self._ranked = Ranked(self.strength(), self.hc)
         return self._ranked
+
+    def levels(self):
+        """the 4-player showdown's strength order, by level"""
+        if self._levels is None:
+            from .four import Levels
+            self._levels = Levels(self.strength())
+        return self._levels
 
     def classes(self):
         """the 3-player showdown's per-board tables, in batches of rows"""

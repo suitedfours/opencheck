@@ -114,6 +114,9 @@ def values(ro, R, hero, pay):
         out = _values2(ro, R, pay)
     elif k == 3:
         out = _values3(ro, R, [p for p in range(3) if hero[:, p].any()], pay)
+    elif k == 4:
+        from .four import values4
+        out = values4(ro.levels, ro.hc, [R], [pay], [hero])[0]
     else:
         out = np.zeros_like(R)
         for p in range(k):
