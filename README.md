@@ -63,7 +63,9 @@ More options:
 
 The tests check the hand evaluator against every 5-card hand, the showdown math and a preflop all-in against brute
 force, the float64 result against exact fractions, the suit shortcuts against walking every runout, and that bad
-files are refused:
+files are refused. `tests/brute.py` is a second best-response calculator that shares nothing with the package (its
+own hand ranking, chip counting, side pots and chance weights, in exact fractions); `tests/test_brute.py` runs both
+on random small spots with 2 to 6 players, random betting trees, all-ins, side pots and suit-symmetric boards:
 
 ```sh
 for t in tests/test_*.py; do python3 $t; done
