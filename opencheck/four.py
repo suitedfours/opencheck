@@ -201,7 +201,7 @@ def values4(levels, hc, Rs, pays, heroes):
     heroes [T][n, 4, H] -> [T][n, 4, H] (numpy). levels() gives the boards' Levels (only asked for when a pot is
     contested)"""
     n, _, H = Rs[0].shape
-    flat, swept = [], {1: [], 2: [], 3: []}
+    flat, swept, shared = [], {1: [], 2: [], 3: []}, {}
     for t, (R, pay, hero) in enumerate(zip(Rs, pays, heroes)):
         for p in range(4):
             if not hero[:, p].any():
@@ -211,6 +211,10 @@ def values4(levels, hc, Rs, pays, heroes):
                 order = sorted(range(3), key=lambda j: th[j] is None)          # thresholded opponents first
                 qq, tt = [q[j] for j in order], [th[j] for j in order]
                 nt = sum(x is not None for x in tt)
+                if nt >= 2 and SHARED and xp is np:     # the contesting players' sweep, shared by their heroes
+                    S = tuple(sorted([p] + qq[:nt]))
+                    shared.setdefault((S, tt[0]), {}).setdefault(t, []).append((p, lam))
+                    continue
                 (flat if nt == 0 else swept[nt]).append((t, p, qq, tt, lam))
     dR = [xp.asarray(R) for R in Rs]
     dhc = xp.asarray(hc)
@@ -234,7 +238,113 @@ def values4(levels, hc, Rs, pays, heroes):
         lev = levels()
         for lo in range(0, len(probs), per):
             _sweep(lev, dhc, dR, probs[lo:lo + per], nt, outs)
+    for (S, s), by_t in shared.items():
+        lev = levels()
+        ts = sorted(by_t)
+        for lo in range(0, len(ts), per):
+            _shared_sweep(lev, dhc, dR, S, s, [(t, by_t[t]) for t in ts[lo:lo + per]], outs)
     return [host(o) for o in outs]
+
+
+SHARED = False      # numpy: one sweep per terminal and set of contesting players, read by each of them. Exact
+                    # (6e-16 of the per-hero sweeps); in numpy about even (0.65-0.84x on an M-series Mac, 1.22x on an
+                    # x86 VM: more, smaller ops). Off until the GPU kernel uses it: it does about half the update
+                    # work when all 4 contest a pot, about the same when 3 do
+
+
+class Shared:
+    """the State of every player at once, for n problems: card matrices M[x], products P[x, y] = M[x] M[y] (x < y),
+    per-card sums r[x], r[x, y] (of M[x] * M[y]), r[x, y, z], MR[x, y] = M[x] r[y], tri[x, y, z] = trace(M[x] M[y]
+    M[z]). A hero reads the triple of the other three through view(), with State.read's formula."""
+
+    def __init__(self, M):
+        self.M = M
+        pairs = [(x, y) for x in range(4) for y in range(x + 1, 4)]
+        self.P = {(x, y): M[x] @ M[y] for x, y in pairs}
+        self.r = [m.sum(2) for m in M]
+        self.rr = {(x, y): (M[x] * M[y]).sum(2) for x, y in pairs}
+        self.trip = [tuple(sorted(set(range(4)) - {p})) for p in range(4)]
+        self.rrr = {T: (M[T[0]] * M[T[1]] * M[T[2]]).sum(2) for T in self.trip}
+        self.MR = {(x, y): xp.einsum("npq,nq->np", M[x], self.r[y]) for x in range(4) for y in range(4) if x != y}
+        self.tri = {T: (M[T[0]] * self.P[T[1], T[2]]).sum((1, 2)) for T in self.trip}
+
+    def prod(self, x, y):
+        return self.P[x, y] if x < y else self.P[y, x].swapaxes(1, 2)
+
+    def add(self, x, i, p, q, w):
+        """w onto entry {p, q} of M[x] in problems i (one hand per problem)"""
+        M, w2 = self.M, w[:, None]
+        Mx = M[x]
+        for y in range(4):
+            if y == x:
+                continue
+            My = M[y]
+            if x < y:                                   # rows p, q of M[x] M[y]
+                P = self.P[x, y]
+                P[i, p] += w2 * My[i, q]; P[i, q] += w2 * My[i, p]
+            else:                                       # columns p, q of M[y] M[x]
+                P = self.P[y, x]
+                P[i, :, p] += w2 * My[i, :, q]; P[i, :, q] += w2 * My[i, :, p]
+            k = (min(x, y), max(x, y))
+            ypq = My[i, p, q]
+            self.rr[k][i, p] += w * ypq; self.rr[k][i, q] += w * ypq
+            self.MR[x, y][i, p] += w * self.r[y][i, q]; self.MR[x, y][i, q] += w * self.r[y][i, p]
+            self.MR[y, x][i] += w2 * (My[i, :, p] + My[i, :, q])
+        for T in self.trip:
+            if x not in T:
+                continue
+            y, z = [o for o in T if o != x]
+            v = w * M[y][i, p, q] * M[z][i, p, q]
+            self.rrr[T][i, p] += v; self.rrr[T][i, q] += v
+            Pyz = self.P[y, z]
+            self.tri[T][i] += w * (Pyz[i, p, q] + Pyz[i, q, p])
+        self.r[x][i, p] += w; self.r[x][i, q] += w
+        Mx[i, p, q] += w; Mx[i, q, p] += w
+
+    def view(self, p):
+        """what State.read needs for hero p: the other three as A, B, C"""
+        a, b, c = self.trip[p]
+        T = self.trip[p]
+        return _View(A=self.M[a], B=self.M[b], C=self.M[c], AC=self.prod(a, c), AB=self.prod(a, b), BC=self.prod(b, c),
+                     ra=self.r[a], rb=self.r[b], rc=self.r[c], rab=self.rr[a, b], rac=self.rr[a, c], rbc=self.rr[b, c],
+                     rabc=self.rrr[T], Arc=self.MR[a, c], Brc=self.MR[b, c], Crb=self.MR[c, b], tri=self.tri[T])
+
+
+class _View:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    read = State.read
+
+
+def _shared_sweep(lev, hc, Rs, S, s, group, outs):
+    """terminals `group` [(t, [(hero, lambda)])] whose players S contest a pot at Gauss point s: S's hands are swept
+    in, the others' reaches count as they are"""
+    n, H = lev.n, lev.H
+    G = len(group)
+    M = [xp.concatenate([xp.zeros((n, 52, 52)) if x in S else card_matrix(Rs[t][:, x], hc) for t, _ in group])
+         for x in range(4)]
+    st = Shared(M)
+    W = {x: xp.concatenate([Rs[t][:, x] for t, _ in group]) for x in S}
+    heroes = sorted({p for _, hs in group for p, _ in hs})
+    V = {p: xp.zeros(G * n * H) for p in heroes}
+    tile = lambda b: (np.arange(G)[:, None] * n + b[None]).ravel()
+    for runs, (b, hand) in lev.steps:
+        plan = [(tile(rb), np.tile(rh, G)) for rb, rh in runs]
+        for first, f in ((True, s), (False, 1 - s)):
+            for i, h in plan:
+                p_, q_ = hc[h, 0], hc[h, 1]
+                for x in S:
+                    st.add(x, i, p_, q_, f * W[x][i, h])
+            if first:
+                pb, ph = tile(b), np.tile(hand, G)
+                for p in heroes:
+                    V[p][pb * H + ph] += st.view(p).read(pb, hc[ph, 0], hc[ph, 1])
+    for p in heroes:
+        V[p] = V[p].reshape(G, n, H)
+    for k, (t, hs) in enumerate(group):
+        for p, lam in hs:
+            outs[t][:, p] += lam * V[p][k]
 
 
 def _sweep(lev, hc, Rs, probs, nt, outs):
