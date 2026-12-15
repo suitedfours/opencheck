@@ -1,0 +1,237 @@
+"""4-player terminal values in closed form: no hand is enumerated.
+
+The hero's share of a pot with t tied contesting opponents is 1/(1+t), or 0 if one is stronger. 1/(1+t) is the
+integral of s^t over [0, 1], and 2-point Gauss-Legendre quadrature is exact for t <= 3, so each pot's share is
+sum_m w_m prod_(contesting opponents o) phi_(s_m)(o), with phi_s = 1 for a weaker hand, s for a tied one, 0 for a
+stronger one (one node, s = 1/2, when one opponent contests). A player's value is then a sum of terms
+lambda * F_h(a, b, c), where a, b, c are the three opponents' reaches, each either as is or times phi_s of its
+strength against the hero's, and
+
+  F_h(a, b, c) = sum over x, y, z avoiding the hero's hand h and each other of a(x) b(y) c(z).
+
+Card removal by inclusion-exclusion on the three pairwise conflicts, with every opponent sum restricted to hands
+avoiding h (a', r_a' = per-card sums, T_a' = totals, A = card matrix of a):
+
+  F_h = T_a T_b T_c - T_c conf(a, b) - T_b conf(a, c) - T_a conf(b, c) + 2 sum_p r_a r_b r_c
+        + r_b' A r_c' + r_a' B r_c' + r_a' C r_b' - 2 (r_ab . r_c + r_ac . r_b + r_bc . r_a) + 4 T_abc - Tri
+
+with conf(a, b) = r_a . r_b - T_ab (pairs that share a card), r_ab the per-card sums of a(x) b(x), and Tri the
+triangles a({p,q}) b({p,r}) c({q,r}). Avoiding h is a correction through the rows of A, B, C and of the products
+AC, AB, BC at h's two cards.
+
+phi depends on the hero's strength, so the matrices are built up level by level in strength order (a sweep): each
+hand is added with weight s, the heroes at that level read their values, then the hand's other 1 - s is added.
+Every product is updated exactly with rank-2 steps, so the sweep costs a few 52-long row updates per hand. All the
+terminals of a street, every player and every term, are separate problems swept together."""
+import numpy as np
+
+G2 = ((0.5, 0.5 - 3 ** 0.5 / 6), (0.5, 0.5 + 3 ** 0.5 / 6))
+
+
+def terms(pay, p, q):
+    """[(thresholds per opponent in q, lambda)]: p's payoff as a sum of products of per-opponent weights; a
+    threshold is s for phi_s, None for the reach as is"""
+    out, const = {}, -float(pay.contrib[p])
+    for who, amount in pay.pots:
+        if p not in who:
+            continue
+        S = tuple(o in who for o in q)
+        if not any(S):
+            const += amount
+            continue
+        for wt, s in (((1.0, 0.5),) if sum(S) == 1 else G2):
+            key = tuple(s if x else None for x in S)
+            out[key] = out.get(key, 0.0) + amount * wt
+    res = [((None, None, None), const)] if const else []
+    return res + list(out.items())
+
+
+class State:
+    """card matrices A, B, C [n, 52, 52] of the three weights, their products AC, AB, BC, per-card sums of each
+    weight and of their products, A r_c, B r_c, C r_b, and Tri, for n independent problems"""
+
+    def __init__(self, A, B, C):
+        self.A, self.B, self.C = A, B, C
+        self.AC, self.AB, self.BC = A @ C, A @ B, B @ C
+        self.ra, self.rb, self.rc = A.sum(2), B.sum(2), C.sum(2)
+        self.rab, self.rac, self.rbc, self.rabc = (A * B).sum(2), (A * C).sum(2), (B * C).sum(2), (A * B * C).sum(2)
+        self.Arc = np.einsum("npq,nq->np", A, self.rc)
+        self.Brc = np.einsum("npq,nq->np", B, self.rc)
+        self.Crb = np.einsum("npq,nq->np", C, self.rb)
+        self.tri = (A * self.BC).sum((1, 2))
+
+    def add_a(self, i, p, q, al):
+        A, B, C = self.A, self.B, self.C
+        a2 = al[:, None]
+        bpq, cpq = B[i, p, q], C[i, p, q]
+        self.ra[i, p] += al; self.ra[i, q] += al
+        self.rab[i, p] += al * bpq; self.rab[i, q] += al * bpq
+        self.rac[i, p] += al * cpq; self.rac[i, q] += al * cpq
+        self.rabc[i, p] += al * bpq * cpq; self.rabc[i, q] += al * bpq * cpq
+        self.tri[i] += al * (self.BC[i, p, q] + self.BC[i, q, p])
+        self.AC[i, p] += a2 * C[i, q]; self.AC[i, q] += a2 * C[i, p]
+        self.AB[i, p] += a2 * B[i, q]; self.AB[i, q] += a2 * B[i, p]
+        self.Arc[i, p] += al * self.rc[i, q]; self.Arc[i, q] += al * self.rc[i, p]
+        A[i, p, q] += al; A[i, q, p] += al
+
+    def add_b(self, i, p, q, be):
+        A, B, C = self.A, self.B, self.C
+        b2 = be[:, None]
+        apq, cpq = A[i, p, q], C[i, p, q]
+        self.rb[i, p] += be; self.rb[i, q] += be
+        self.rab[i, p] += be * apq; self.rab[i, q] += be * apq
+        self.rbc[i, p] += be * cpq; self.rbc[i, q] += be * cpq
+        self.rabc[i, p] += be * apq * cpq; self.rabc[i, q] += be * apq * cpq
+        self.tri[i] += be * (np.einsum("ij,ij->i", A[i, p], C[i, q]) + np.einsum("ij,ij->i", A[i, q], C[i, p]))
+        self.AB[i, :, p] += b2 * A[i, :, q]; self.AB[i, :, q] += b2 * A[i, :, p]
+        self.BC[i, p] += b2 * C[i, q]; self.BC[i, q] += b2 * C[i, p]
+        self.Brc[i, p] += be * self.rc[i, q]; self.Brc[i, q] += be * self.rc[i, p]
+        self.Crb[i] += b2 * (C[i, :, p] + C[i, :, q])
+        B[i, p, q] += be; B[i, q, p] += be
+
+    def add_c(self, i, p, q, ga):
+        A, B, C = self.A, self.B, self.C
+        g2 = ga[:, None]
+        apq, bpq = A[i, p, q], B[i, p, q]
+        self.rc[i, p] += ga; self.rc[i, q] += ga
+        self.rac[i, p] += ga * apq; self.rac[i, q] += ga * apq
+        self.rbc[i, p] += ga * bpq; self.rbc[i, q] += ga * bpq
+        self.rabc[i, p] += ga * apq * bpq; self.rabc[i, q] += ga * apq * bpq
+        self.tri[i] += ga * (np.einsum("ij,ij->i", A[i, :, p], B[i, :, q]) + np.einsum("ij,ij->i", A[i, :, q], B[i, :, p]))
+        self.AC[i, :, p] += g2 * A[i, :, q]; self.AC[i, :, q] += g2 * A[i, :, p]
+        self.BC[i, :, p] += g2 * B[i, :, q]; self.BC[i, :, q] += g2 * B[i, :, p]
+        self.Arc[i] += g2 * (A[i, :, p] + A[i, :, q])
+        self.Brc[i] += g2 * (B[i, :, p] + B[i, :, q])
+        self.Crb[i, p] += ga * self.rb[i, q]; self.Crb[i, q] += ga * self.rb[i, p]
+        C[i, p, q] += ga; C[i, q, p] += ga
+
+    def read(self, i, e1, e2):
+        """F_h for heroes {e1, e2} in problems i"""
+        m = len(i)
+        k = np.arange(m)
+        d = np.ones((m, 52))
+        d[k, e1] = 0
+        d[k, e2] = 0
+        col = lambda M, e: M[i, :, e]
+        row = lambda M, e: M[i, e, :]
+        dot = lambda u, v: np.einsum("ij,ij->i", u, v)
+        y = lambda v, e: v[k, e]
+        x = lambda v, e: v[k, e][:, None]
+        a1, a2, b1, b2 = col(self.A, e1), col(self.A, e2), col(self.B, e1), col(self.B, e2)
+        c1, c2 = col(self.C, e1), col(self.C, e2)
+        ra = d * (self.ra[i] - a1 - a2)
+        rb = d * (self.rb[i] - b1 - b2)
+        rc = d * (self.rc[i] - c1 - c2)
+        rab = d * (self.rab[i] - a1 * b1 - a2 * b2)
+        rac = d * (self.rac[i] - a1 * c1 - a2 * c2)
+        rbc = d * (self.rbc[i] - b1 * c1 - b2 * c2)
+        tabc = (d * (self.rabc[i] - a1 * b1 * c1 - a2 * b2 * c2)).sum(1) / 2
+        Ta, Tb, Tc = ra.sum(1) / 2, rb.sum(1) / 2, rc.sum(1) / 2
+        Tab, Tac, Tbc = rab.sum(1) / 2, rac.sum(1) / 2, rbc.sum(1) / 2
+        rcf, rbf = self.rc[i], self.rb[i]
+        Arc = (self.Arc[i] - a1 * x(rcf, e1) - a2 * x(rcf, e2) - col(self.AC, e1) - col(self.AC, e2)
+               + a2 * x(c2, e1) + a1 * x(c1, e2))
+        Brc = (self.Brc[i] - b1 * x(rcf, e1) - b2 * x(rcf, e2) - col(self.BC, e1) - col(self.BC, e2)
+               + b2 * x(c2, e1) + b1 * x(c1, e2))
+        Crb = (self.Crb[i] - c1 * x(rbf, e1) - c2 * x(rbf, e2) - row(self.BC, e1) - row(self.BC, e2)
+               + c2 * x(b2, e1) + c1 * x(b1, e2))
+        # triangles through a hero card (rows of A, B, C at e are their columns), and through both
+        tau = (dot(row(self.AC, e1), b1) + dot(row(self.AB, e1), c1) + dot(col(self.AB, e1), c1)
+               + dot(row(self.AC, e2), b2) + dot(row(self.AB, e2), c2) + dot(col(self.AB, e2), c2))
+        tri = (self.tri[i] - tau + y(a2, e1) * (dot(b1, c2) + dot(b2, c1)) + y(b2, e1) * (dot(a1, c2) + dot(a2, c1))
+               + y(c2, e1) * (dot(a1, b2) + dot(a2, b1)))
+        conf = lambda r1, r2, T: dot(r1, r2) - T
+        return (Ta * Tb * Tc - (Tc * conf(ra, rb, Tab) + Tb * conf(ra, rc, Tac) + Ta * conf(rb, rc, Tbc))
+                + 2 * np.einsum("ij,ij,ij->i", ra, rb, rc) + dot(rb, Arc) + dot(ra, Brc) + dot(ra, Crb)
+                - 2 * (dot(rab, rc) + dot(rac, rb) + dot(rbc, ra)) + 4 * tabc - tri)
+
+
+def card_matrix(W, hc):
+    M = np.zeros((W.shape[0], 52, 52))
+    M[:, hc[:, 0], hc[:, 1]] = W
+    M[:, hc[:, 1], hc[:, 0]] = W
+    return M
+
+
+class Levels:
+    """per batch of boards: the hands in strength order, by level, for the sweep"""
+
+    def __init__(self, s):
+        n, H = s.shape
+        order = np.argsort(s, axis=1, kind="stable")
+        ss = np.take_along_axis(s, order, 1)
+        new = np.ones(ss.shape, bool)
+        new[:, 1:] = ss[:, 1:] != ss[:, :-1]
+        lv = np.cumsum(new, 1) - 1
+        pos = np.arange(H)[None] - np.maximum.accumulate(np.where(new, np.arange(H), 0), 1)
+        self.n, self.H = n, H
+        self.steps = []                     # per level: (boards, hands, position in the level's run)
+        for l in range(int(lv.max()) + 1):
+            b, j = np.nonzero(lv == l)
+            self.steps.append((b, order[b, j], pos[b, j]))
+
+
+BATCH = 2 ** 11                             # problem-board pairs swept at once (each holds six 52 x 52 matrices)
+
+
+def values4(levels, hc, Rs, pays, heroes):
+    """terminal values for 4 players at several terminals on the same boards: Rs [T][n, 4, H] reaches, pays [T],
+    heroes [T][n, 4, H] -> [T][n, 4, H]. levels() gives the boards' Levels (only asked for when a pot is
+    contested)"""
+    n, _, H = Rs[0].shape
+    outs = [np.zeros((n, 4, H)) for _ in Rs]
+    flat, swept = [], {1: [], 2: [], 3: []}
+    for t, (R, pay, hero) in enumerate(zip(Rs, pays, heroes)):
+        for p in range(4):
+            if not hero[:, p].any():
+                continue
+            q = [o for o in range(4) if o != p]
+            for th, lam in terms(pay, p, q):
+                order = sorted(range(3), key=lambda j: th[j] is None)          # thresholded opponents first
+                qq, tt = [q[j] for j in order], [th[j] for j in order]
+                nt = sum(x is not None for x in tt)
+                (flat if nt == 0 else swept[nt]).append((t, p, qq, tt, lam))
+    per = max(1, BATCH // n)
+    for lo in range(0, len(flat), per):                 # no pot contested: one read of every hero, no sweep
+        part = flat[lo:lo + per]
+        st = State(*[np.concatenate([card_matrix(Rs[t][:, qq[j]], hc) for t, p, qq, tt, lam in part]) for j in range(3)])
+        m = len(part) * n
+        v = st.read(np.repeat(np.arange(m), H), np.tile(hc[:, 0], m), np.tile(hc[:, 1], m)).reshape(len(part), n, H)
+        for k, (t, p, qq, tt, lam) in enumerate(part):
+            outs[t][:, p] += lam * v[k]
+    for nt, probs in swept.items():
+        if not probs:
+            continue
+        lev = levels()
+        per = max(1, BATCH // n)
+        for lo in range(0, len(probs), per):
+            _sweep(lev, hc, Rs, probs[lo:lo + per], nt, outs)
+    return outs
+
+
+def _sweep(lev, hc, Rs, probs, nt, outs):
+    n, H = lev.n, lev.H
+    P = len(probs)
+    mats = [np.concatenate([card_matrix(Rs[t][:, qq[j]], hc) if j >= nt else np.zeros((n, 52, 52))
+                            for t, p, qq, tt, lam in probs]) for j in range(3)]
+    st = State(*mats)
+    W = [np.concatenate([Rs[t][:, qq[j]] for t, p, qq, tt, lam in probs]) for j in range(nt)]
+    sv = np.repeat([tt[0] for t, p, qq, tt, lam in probs], n)
+    lam = np.repeat([x[4] for x in probs], n)
+    adds = (st.add_a, st.add_b, st.add_c)[:nt]
+    for b, hand, pos in lev.steps:
+        pb = (np.arange(P)[:, None] * n + b[None]).ravel()
+        ph = np.tile(hand, P)
+        pp = np.tile(pos, P)
+        for first in (True, False):
+            f = sv if first else 1 - sv
+            for r in range(int(pos.max()) + 1):
+                sel = pp == r
+                i, h = pb[sel], ph[sel]
+                for add, w in zip(adds, W):
+                    add(i, hc[h, 0], hc[h, 1], f[i] * w[i, h])
+            if first:
+                v = lam[pb] * st.read(pb, hc[ph, 0], hc[ph, 1])
+                for k, (t, p, qq, tt, _) in enumerate(probs):
+                    s = slice(k * len(b), (k + 1) * len(b))
+                    outs[t][b, p, hand] += v[s]
