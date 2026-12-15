@@ -179,6 +179,12 @@ class Levels:
         lv = np.cumsum(new, 1) - 1
         pos = np.arange(H)[None] - np.maximum.accumulate(np.where(new, np.arange(H), 0), 1)
         self.n, self.H = n, H
+        self.order = order                  # hands in strength order, per board
+        L = int(lv.max()) + 1
+        self.bounds = np.full((n, L + 1), H)    # first position of each level, H past the board's last
+        for b in range(n):
+            starts = np.flatnonzero(new[b])
+            self.bounds[b, :len(starts)] = starts
         self.steps = []                     # per level: ([(boards, hands) for each position in the run], all of it)
         for l in range(int(lv.max()) + 1):
             b, j = np.nonzero(lv == l)
@@ -209,12 +215,16 @@ def values4(levels, hc, Rs, pays, heroes):
     dR = [xp.asarray(R) for R in Rs]
     dhc = xp.asarray(hc)
     outs = [xp.zeros((n, 4, H)) for _ in Rs]
-    per = max(1, min(BATCH // n, READS // (n * H)))
+    per = max(1, BATCH // n) if xp is not np else max(1, min(BATCH // n, READS // (n * H)))
     for lo in range(0, len(flat), per):                 # no pot contested: one read of every hero, no sweep
         part = flat[lo:lo + per]
         st = State(*[xp.concatenate([card_matrix(dR[t][:, qq[j]], dhc) for t, p, qq, tt, lam in part]) for j in range(3)])
         m = len(part) * n
-        v = st.read(xp.repeat(xp.arange(m), H), xp.tile(dhc[:, 0], m), xp.tile(dhc[:, 1], m)).reshape(len(part), n, H)
+        if xp is not np:
+            from . import fourgpu
+            v = fourgpu.read_all(st, xp.ascontiguousarray(dhc.astype(xp.int64).ravel()), n, H, len(part))
+        else:
+            v = st.read(xp.repeat(xp.arange(m), H), xp.tile(dhc[:, 0], m), xp.tile(dhc[:, 1], m)).reshape(len(part), n, H)
         for k, (t, p, qq, tt, lam) in enumerate(part):
             outs[t][:, p] += lam * v[k]
     per = max(1, BATCH // n)
