@@ -161,7 +161,7 @@ class Deal:
         self.groups = ro.groups + (m,)
         rows = max(1, ROW_BUDGET // (ro.hl.n * 8 * TABLES))
         self.cuts = list(range(0, len(self.dealt), rows)) + [len(self.dealt)]
-        self._child = None
+        self._child, self._strengths = None, {}
         self.symmetric = not all(len(s) == 1 for s in self.stab)
         if self.symmetric:
             self.inv = np.stack([np.argsort(h) for h in sym.hmaps])
@@ -177,7 +177,11 @@ class Deal:
             yield self._child, slice(None)
             return
         for lo, hi in zip(self.cuts[:-1], self.cuts[1:]):
-            yield self.make(slice(lo, hi)), slice(lo, hi)
+            child = self.make(slice(lo, hi))
+            child._s = self._strengths.get(lo)          # hand strengths are kept for every piece: they're small
+            yield child, slice(lo, hi)
+            if child._s is not None:
+                self._strengths[lo] = child._s
 
     def make(self, sl):
         ro = self.ro
