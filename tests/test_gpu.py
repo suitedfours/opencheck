@@ -40,3 +40,43 @@ for k in (3, 4):
         worst = max(worst, float(np.abs(got - want).max() / np.abs(want).max()))
 assert worst < 1e-13, worst
 print(f"gpu: 3- and 4-player terminal values match numpy to {worst:.1e} (relative)")
+
+# --gpu with --jobs: the processes fork before the parent first uses the GPU (a CUDA context doesn't survive a fork).
+# A fresh process, since this one has used the GPU above.
+import json, subprocess, tempfile
+from opencheck.game import Game
+from opencheck.tree import build
+from opencheck.cards import cards, parse_range
+game = {"players": 4, "board": "Ad8s8c5h", "pot": 8.0, "stack": 6.0,
+        "ranges": ["AK,99", "KQ,66", "AJ,44", "AT,22"]}
+tree = build(game, [[[], [], 0], [[], [], 0]])          # check or all-in, no raise: small and quick
+b = cards(game["board"])
+held = np.nonzero(sum(parse_range(r) for r in game["ranges"]) > 0)[0]
+hands = [int(h) for h in held if not set(COMBOS[h].tolist()) & set(b)]
+
+
+def nodes(t, d=0):
+    if "player" in t:
+        yield d, len(t["actions"])
+        for c in t["children"]:
+            yield from nodes(c, d)
+    elif "deal" in t:
+        yield from nodes(t["deal"], d + 1)
+
+
+doc = {"format": "opencheck/1", "game": game, "hands": hands, "tree": tree}
+arrays = {i: rng.random((52,) * d + (A, len(hands))) for i, (d, A) in enumerate(nodes(tree))}
+four.xp = np
+want = Game(doc, arrays=arrays).check()
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "spot.json")
+    with open(path, "w") as f:
+        json.dump(dict(doc, strategy={str(i): a.tolist() for i, a in arrays.items()}), f)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run([sys.executable, "-m", "opencheck", path, "--gpu", "--jobs", "3", "--json", path + ".out"],
+                   cwd=root, check=True, capture_output=True)
+    got = json.load(open(path + ".out"))
+got = got[0] if isinstance(got, list) else got
+gap = max(abs(x - y) for key in ("ev", "br", "gain_chips") for x, y in zip(want[key], got[key])) / game["pot"]
+assert gap < 1e-12, gap
+print(f"gpu: a 4-way turn with --gpu --jobs 3 matches numpy to {gap:.1e} of the pot")
