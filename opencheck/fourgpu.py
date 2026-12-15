@@ -218,7 +218,7 @@ class Plan:
                                 cupy.asarray(b.astype(np.int64)), cupy.asarray(hand.astype(np.int64)), len(b)))
 
 
-def sweep_one(st, plan, n, H, nt, W, sv, P):
+def sweep(st, plan, n, H, nt, W, sv, P):
     """the whole sweep for P problems on n boards in one kernel: a block per problem-board walks every level"""
     import numpy as np
     out = cupy.zeros(P * n * H)
@@ -230,7 +230,7 @@ def sweep_one(st, plan, n, H, nt, W, sv, P):
     return out
 
 
-def sweep(st, plan, n, H, nt, W, sv, P):
+def sweep_levels(st, plan, n, H, nt, W, sv, P):
     """the whole sweep for P problems on n boards: returns F per (problem, board, hand) of every level's heroes"""
     import numpy as np
     out = cupy.zeros(P * n * H)
