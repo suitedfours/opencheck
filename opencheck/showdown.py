@@ -112,6 +112,8 @@ def values(ro, R, hero, pay):
     N, k, H = R.shape
     if k == 2:
         out = _values2(ro, R, pay)
+    elif k == 3:
+        out = _values3(ro, R, [p for p in range(3) if hero[:, p].any()], pay)
     else:
         out = np.zeros_like(R)
         for p in range(k):
@@ -134,6 +136,189 @@ def _values2(ro, R, pay):
                 lt, le = ro.ranked().below(f)
                 v += 0.5 * amount * (lt + le)
         out[:, p] = v
+    return out
+
+
+# ---- 3 players ----
+#
+# Hero h = {e1, e2}; the other two players hold x (weights g) and y (weights h). Each of x and y falls in a class
+# by strength against the hero's hand: 0 weaker, 1 tied, 2 stronger. What the hero gets from a deal depends only
+# on the two classes, so the hero's value is sum over x, y disjoint from h and from each other of
+# g(x) h(y) K[cx, cy], with K the 3 x 3 payoff kernel of the terminal. With A_i = g on class i, B_j = h on class j,
+# and O = the pairs (x != y) that share exactly one card, both avoiding h:
+#
+#   value = sum_ij K_ij [T(A_i') T(B_j') - sum_{x avoids h} A_i(x) B_j(x) - O_ij]
+#
+# T(A') is A's weight on hands avoiding h. O is all pairs sharing one card, sum_c r_A(c) r_B(c) - 2 sum_x A B
+# (r: per-card sums), less the pairs that touch h. By inclusion-exclusion on the three cards of a pair
+# x = {c, a}, y = {c, b}, those are, for each e in h, the pairs sharing c = e (r_A(e) r_B(e) - sum_{x ∋ e} A B),
+# plus the pairs where one hand holds a hero card: each such hand z = {e, c'} (a neighbour of h) adds
+# B(z) r_A(c') + A(z) r_B(c') - 2 A(z) B(z), and a pair of neighbours {e1, c}, {e2, c} was counted twice and adds
+# back A(z) B({e2, c}). Per-card sums by class at the hero's level come from tables over (level, card), so all of
+# it costs a few operations per (hero, neighbour) slot. With no strength in the payoff (folds, pots nobody
+# contests), K is one number and the same sums come from 52 x 52 card matrices.
+
+SLOTS = 2 ** 21              # (hero, neighbour) slots or table entries per batch of boards in the 3-player showdown
+KAPPA = {(): np.ones((3, 3)), (0,): np.array([[1.0] * 3, [0.5] * 3, [0.0] * 3]),
+         (0, 1): np.array([[1.0, 0.5, 0.0], [0.5, 1 / 3, 0.0], [0.0, 0.0, 0.0]])}
+KAPPA[(1,)] = KAPPA[(0,)].T.copy()
+
+
+def kernel(pay, p, q):
+    """K [3, 3]: player p's payoff by the classes of q[0] and q[1] against p's hand"""
+    K = np.full((3, 3), -float(pay.contrib[p]))
+    for who, amount in pay.pots:
+        if p in who:
+            K += amount * KAPPA[tuple(i for i in (0, 1) if q[i] in who)]
+    return K
+
+
+class Classes:
+    """per batch of boards: each hand's strength level (dense rank on its board), L levels, and for every
+    (hero, neighbour) slot its flat index into [3, n, L, 52] class tables at (class of the neighbour against the
+    hero, board, hero's level, the neighbour's other card), and the classes of (neighbour, pt) as an index into K"""
+
+    def __init__(self, s, hl):
+        nb = hl.neighbours()
+        n, H = s.shape
+        self.n = n
+        order = np.argsort(s, axis=1, kind="stable")
+        ss = np.take_along_axis(s, order, 1)
+        new = np.ones(ss.shape, bool)
+        new[:, 1:] = ss[:, 1:] != ss[:, :-1]
+        lvl = np.empty(s.shape, np.int64)
+        np.put_along_axis(lvl, order, np.cumsum(new, 1) - 1, 1)
+        self.lvl, self.L = lvl, int(lvl.max()) + 1
+        L = self.L
+        base = (np.arange(n) * L)[:, None] + lvl                             # [n, H] board and level
+        self.flat = base.ravel()
+        self.card = [(base * 52 + hl.hc[None, :, j]).ravel() for j in (0, 1)]
+        lo = lvl[:, nb["owner"]]
+        cz = np.sign(lvl[:, nb["z"]] - lo) + 1
+        lvp = np.concatenate([lvl, np.zeros((n, 1), np.int64)], 1)
+        cpt = np.where(nb["pt"] == H, 0, np.sign(lvp[:, nb["pt"]] - lo) + 1)
+        self.tix = cz * (n * L * 52) + base[:, nb["owner"]] * 52 + nb["c"]          # intp: gathers don't convert
+        self.kzp = (cz * 3 + cpt).astype(np.int8)
+
+    @classmethod
+    def batches(cls, s, hl):
+        """[(rows, Classes)] covering every row, each batch within SLOTS"""
+        P = len(hl.neighbours()["z"])
+        ss = np.sort(s, 1)
+        levels = 1 + (ss[:, 1:] != ss[:, :-1]).sum(1)
+        out, lo = [], 0
+        while lo < len(s):
+            hi, L = lo + 1, levels[lo]
+            while hi < len(s) and (hi + 1 - lo) * max(P, 156 * max(L, levels[hi])) <= SLOTS:
+                L = max(L, levels[hi])
+                hi += 1
+            out.append((slice(lo, hi), cls(s[lo:hi], hl)))
+            lo = hi
+        return out
+
+    def tables(self, W):
+        """W [n, H] -> rc [3, n * L * 52]: per (board, level, card) the weight of hands holding the card that are
+        weaker than, as strong as, stronger than the level; tt [3, n, L] the same over all hands"""
+        n, L = self.n, self.L
+        M = n * L * 52
+        w = W.ravel()
+        at = (np.bincount(self.card[0], w, minlength=M) + np.bincount(self.card[1], w, minlength=M)).reshape(n, L, 52)
+        cum = np.cumsum(at, 1)
+        rc = np.empty((3, n, L, 52))
+        np.subtract(cum, at, out=rc[0])
+        rc[1] = at
+        np.subtract(cum[:, -1:], cum, out=rc[2])
+        tat = np.bincount(self.flat, w, minlength=n * L).reshape(n, L)
+        tc = np.cumsum(tat, 1)
+        return rc.reshape(3, M), np.stack([tc - tat, tat, tc[:, -1:] - tc])
+
+    def hero(self, rc, tt, W):
+        """per hero, at its level: class sums over hands avoiding its cards [3, n, H], and at each of its cards"""
+        tv = np.take_along_axis(tt, self.lvl[None], 2)
+        r1, r2 = rc[:, self.card[0]].reshape(tv.shape), rc[:, self.card[1]].reshape(tv.shape)
+        t = tv - r1 - r2
+        t[1] += W                                       # the hero's own combo, tied with itself
+        return t, r1, r2
+
+
+def _values3(ro, R, players, pay):
+    """values [N, 3, H] for the players listed; the per-player tables are built once and shared"""
+    out = np.zeros_like(R)
+    ks = {}
+    for p in players:
+        q = [x for x in range(3) if x != p]
+        K = kernel(pay, p, q)
+        if (K == K[0, 0]).all():
+            out[:, p] = K[0, 0] * _flat3(R[:, q[0]], R[:, q[1]], ro.hl)
+        else:
+            ks[p] = (q, K)
+    if not ks:
+        return out
+    nb = ro.hl.neighbours()
+    for rows, c in ro.classes():
+        n = rows.stop - rows.start
+        Rb = R[rows]
+        one, two = {}, {}
+        for q, _ in ks.values():
+            for x in q:
+                if x not in one:
+                    W = Rb[:, x]
+                    rc, tt = c.tables(W)
+                    Wp = np.concatenate([W, np.zeros((n, 1))], 1)
+                    one[x] = (W, rc, c.hero(rc, tt, W), Wp[:, nb["z"]], Wp[:, nb["pt"]], tt)
+            pair = tuple(q)
+            if pair not in two:
+                W = Rb[:, q[0]] * Rb[:, q[1]]
+                rc, tt = c.tables(W)
+                two[pair] = (W, c.hero(rc, tt, W), tt)
+        for p, (q, K) in ks.items():
+            out[rows, p] = _classes3(c, one[q[0]], one[q[1]], two[tuple(q)], K, nb)
+    return out
+
+
+def _classes3(c, G, Hh, GH, K, nb):
+    """one player's values on one batch of boards, from the other two players' tables G and Hh and their product's"""
+    g, rg, (Ag, g1, g2), gz, _, _ = G
+    h, rh, (Ah, h1, h2), hz, hpt, _ = Hh
+    gh, (Agh, gh1, gh2), tgh = GH
+    n = len(g)
+    dK = np.diag(K)
+    quad = lambda a, b: (a * np.tensordot(K, b, 1)).sum(0)
+    diag = lambda a: np.tensordot(dK, a, 1)
+    RA = K.T @ rg                                       # RA[j] = sum_i K[i, j] r_g,i
+    RB = K @ rh                                         # RB[i] = sum_j K[i, j] r_h,j
+    S = (RA * rh).sum(0).reshape(n, c.L, 52).sum(2)     # sum_c r_g(c)^T K r_h(c), per level
+    O = np.take_along_axis(S - 2 * diag(tgh), c.lvl, 1)
+    O -= quad(g1, h1) + quad(g2, h2) - diag(gh1 + gh2)
+    O += 2 * diag(gh1 + gh2) - 4 * dK[1] * gh            # neighbours' own A(z) B(z) K[cz, cz]
+    term = hz * RA.ravel()[c.tix]
+    term += gz * (RB.ravel()[c.tix] - hpt * K.ravel()[c.kzp])
+    O[:, nb["heads"]] -= np.add.reduceat(term, nb["starts"], axis=1)
+    return quad(Ag, Ah) - diag(Agh) - O
+
+
+def _flat3(g, h, hl):
+    """sum over x, y disjoint from each hand and each other of g(x) h(y), [N, H]"""
+    out = np.empty(g.shape)
+    step = max(1, SLOTS // 2704)
+    e1, e2 = hl.hc[:, 0], hl.hc[:, 1]
+    for lo in range(0, len(g), step):
+        G, Hh = g[lo:lo + step], h[lo:lo + step]
+        gh = G * Hh
+        rg, rh, rgh = G @ hl.cards, Hh @ hl.cards, gh @ hl.cards
+        Gm, Hm = card_matrices(G, hl.hc), card_matrices(Hh, hl.hc)
+        uH = np.einsum("nec,nc->ne", Hm, rg)
+        uG = np.einsum("nec,nc->ne", Gm, rh)
+        M = Gm @ Hm
+        Tg = G.sum(1, keepdims=True) - rg[:, e1] - rg[:, e2] + G
+        Th = Hh.sum(1, keepdims=True) - rh[:, e1] - rh[:, e2] + Hh
+        Y = gh.sum(1, keepdims=True) - rgh[:, e1] - rgh[:, e2] + gh
+        O = (rg * rh).sum(1, keepdims=True) - 2 * gh.sum(1, keepdims=True)
+        O = O - (rg[:, e1] * rh[:, e1] + rg[:, e2] * rh[:, e2] - rgh[:, e1] - rgh[:, e2])
+        O -= (uH[:, e1] + uH[:, e2] - Hh * (rg[:, e1] + rg[:, e2]) + uG[:, e1] + uG[:, e2] - G * (rh[:, e1] + rh[:, e2])
+              - M[:, e1, e2] - M[:, e2, e1])
+        O += 2 * (rgh[:, e1] + rgh[:, e2] - 2 * gh)
+        out[lo:lo + step] = Tg * Th - Y - O
     return out
 
 

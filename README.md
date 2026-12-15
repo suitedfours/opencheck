@@ -29,9 +29,9 @@ gain:
 ```
 jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQc2h, pot 8, 108 decision nodes, 353 hands, 0.27 s
   player           EV   gain chips      % pot         bb       +-
-       0    -6.552681    26.221643  327.77053  26.221643    1e-09
-       1     1.179963    27.808265  347.60331  27.808265    1e-09
-       2     5.872718    26.287204  328.59005  26.287204    1e-09
+       0    -6.552681    26.221643  327.77053  26.221643    5e-09
+       1     1.179963    27.808265  347.60331  27.808265    5e-09
+       2     5.872718    26.287204  328.59005  26.287204    5e-09
   max 347.60331% of pot, mean 334.65463%; EVs sum to 0.5 (dead money 0.5); strategy rows off by up to 1.0e-06 before normalizing
   worst nodes: root/bet 97.5 (player 1) 142.1177%; root (player 0) 137.3076%; root/bet 97.5/call (player 2) 79.6068%
   worst hands: player 0 4c3c, 2s2c, 2d2c; player 1 8s8c, 8h8c, 8s8h; player 2 8s8c, 8h8c, 8s8h

@@ -81,7 +81,10 @@ def rounding_bound(g, totals, Z):
     chance only scale it down."""
     k, H = g.k, g.H
     f = 2 * (k - 2)
-    terms = 4 if k == 2 else 6 + 2 * f + f * f
+    # 3 players: 16 for the product of two class sums of four parts each, 2 for each per-card dot product, pair
+    # total, sum over the hero's cards and the hand itself (8), 8 for the neighbours' own A B and 6 for the
+    # neighbour slots, doubled for the differences inside the class tables
+    terms = 4 if k == 2 else 64 if k == 3 else 6 + 2 * f + f * f
     support = sorted((g.r0 > 0).sum(1))
     tuples = int(np.prod(support[-(k - 3):])) if k > 3 else 0
     longest = max((path_ops(g.root)), 1)
