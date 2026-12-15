@@ -1,0 +1,186 @@
+"""The 4-player sweep on a GPU (CuPy): one kernel adds a strength level's hands, one reads its heroes.
+
+Same updates and the same read formula as opencheck.four, in float64. A block of 64 threads works on one
+problem-board: thread j owns card column j of the rows a hand {p, q} touches (or row j of its columns), thread 0
+the per-card and scalar updates and the matrix entries, and sums over the 52 cards go through shared memory. The
+hands of one level are added in order inside the block, so a level costs one launch instead of one per hand."""
+import cupy
+
+_SRC = r'''
+#define IDX(i, r, c) ((size_t)(i) * 2704 + (r) * 52 + (c))
+#define V(i, c) ((size_t)(i) * 52 + (c))
+
+__device__ double block_sum(double *s, double v, int j) {
+  s[j] = v;
+  __syncthreads();
+  for (int h = 32; h > 0; h >>= 1) { if (j < h) s[j] += s[j + h]; __syncthreads(); }
+  double r = s[0];
+  __syncthreads();
+  return r;
+}
+
+// add every hand of this level to problem-board i, each with weight f[i] times its reach in W0, W1, W2 (nt of them)
+extern "C" __global__ void level_add(int nt, int n, int H, const long long *off, const long long *hand,
+    const long long *hc, const double *f, const double *W0, const double *W1, const double *W2,
+    double *A, double *B, double *C, double *AC, double *AB, double *BC,
+    double *ra, double *rb, double *rc, double *rab, double *rac, double *rbc, double *rabc,
+    double *Arc, double *Brc, double *Crb, double *tri) {
+  __shared__ double s[64];
+  long long i = blockIdx.x;
+  int b = (int)(i % n), j = threadIdx.x;
+  for (long long t = off[b]; t < off[b + 1]; t++) {
+    long long h = hand[t], p = hc[2 * h], q = hc[2 * h + 1];
+    double fi = f[i];
+    if (nt >= 1) {
+      double al = fi * W0[(size_t)i * H + h];
+      if (j < 52) {
+        AC[IDX(i, p, j)] += al * C[IDX(i, q, j)]; AC[IDX(i, q, j)] += al * C[IDX(i, p, j)];
+        AB[IDX(i, p, j)] += al * B[IDX(i, q, j)]; AB[IDX(i, q, j)] += al * B[IDX(i, p, j)];
+      }
+      if (j == 0) {
+        double bpq = B[IDX(i, p, q)], cpq = C[IDX(i, p, q)];
+        ra[V(i, p)] += al; ra[V(i, q)] += al;
+        rab[V(i, p)] += al * bpq; rab[V(i, q)] += al * bpq;
+        rac[V(i, p)] += al * cpq; rac[V(i, q)] += al * cpq;
+        rabc[V(i, p)] += al * bpq * cpq; rabc[V(i, q)] += al * bpq * cpq;
+        tri[i] += al * (BC[IDX(i, p, q)] + BC[IDX(i, q, p)]);
+        Arc[V(i, p)] += al * rc[V(i, q)]; Arc[V(i, q)] += al * rc[V(i, p)];
+        A[IDX(i, p, q)] += al; A[IDX(i, q, p)] += al;
+      }
+      __syncthreads();
+    }
+    if (nt >= 2) {
+      double be = fi * W1[(size_t)i * H + h];
+      double t2 = 0.0;
+      if (j < 52) {
+        t2 = A[IDX(i, p, j)] * C[IDX(i, q, j)] + A[IDX(i, q, j)] * C[IDX(i, p, j)];
+        AB[IDX(i, j, p)] += be * A[IDX(i, j, q)]; AB[IDX(i, j, q)] += be * A[IDX(i, j, p)];
+        BC[IDX(i, p, j)] += be * C[IDX(i, q, j)]; BC[IDX(i, q, j)] += be * C[IDX(i, p, j)];
+        Crb[V(i, j)] += be * (C[IDX(i, j, p)] + C[IDX(i, j, q)]);
+      }
+      double tsum = block_sum(s, t2, j);
+      if (j == 0) {
+        double apq = A[IDX(i, p, q)], cpq = C[IDX(i, p, q)];
+        rb[V(i, p)] += be; rb[V(i, q)] += be;
+        rab[V(i, p)] += be * apq; rab[V(i, q)] += be * apq;
+        rbc[V(i, p)] += be * cpq; rbc[V(i, q)] += be * cpq;
+        rabc[V(i, p)] += be * apq * cpq; rabc[V(i, q)] += be * apq * cpq;
+        tri[i] += be * tsum;
+        Brc[V(i, p)] += be * rc[V(i, q)]; Brc[V(i, q)] += be * rc[V(i, p)];
+        B[IDX(i, p, q)] += be; B[IDX(i, q, p)] += be;
+      }
+      __syncthreads();
+    }
+    if (nt >= 3) {
+      double ga = fi * W2[(size_t)i * H + h];
+      double t3 = 0.0;
+      if (j < 52) {
+        t3 = A[IDX(i, j, p)] * B[IDX(i, j, q)] + A[IDX(i, j, q)] * B[IDX(i, j, p)];
+        AC[IDX(i, j, p)] += ga * A[IDX(i, j, q)]; AC[IDX(i, j, q)] += ga * A[IDX(i, j, p)];
+        BC[IDX(i, j, p)] += ga * B[IDX(i, j, q)]; BC[IDX(i, j, q)] += ga * B[IDX(i, j, p)];
+        Arc[V(i, j)] += ga * (A[IDX(i, j, p)] + A[IDX(i, j, q)]);
+        Brc[V(i, j)] += ga * (B[IDX(i, j, p)] + B[IDX(i, j, q)]);
+      }
+      double tsum = block_sum(s, t3, j);
+      if (j == 0) {
+        double apq = A[IDX(i, p, q)], bpq = B[IDX(i, p, q)];
+        rc[V(i, p)] += ga; rc[V(i, q)] += ga;
+        rac[V(i, p)] += ga * apq; rac[V(i, q)] += ga * apq;
+        rbc[V(i, p)] += ga * bpq; rbc[V(i, q)] += ga * bpq;
+        rabc[V(i, p)] += ga * apq * bpq; rabc[V(i, q)] += ga * apq * bpq;
+        tri[i] += ga * tsum;
+        Crb[V(i, p)] += ga * rb[V(i, q)]; Crb[V(i, q)] += ga * rb[V(i, p)];
+        C[IDX(i, p, q)] += ga; C[IDX(i, q, p)] += ga;
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// F for hero (e1, e2) in problem-board i, for each (problem, hero) pair of this level; out[k] = F
+extern "C" __global__ void level_read(int n, int m, const long long *hb, const long long *hh, const long long *hc,
+    const double *A, const double *B, const double *C, const double *AC, const double *AB, const double *BC,
+    const double *ra_, const double *rb_, const double *rc_, const double *rab_, const double *rac_,
+    const double *rbc_, const double *rabc_, const double *Arc_, const double *Brc_, const double *Crb_,
+    const double *tri_, double *out) {
+  __shared__ double s[64];
+  long long k = blockIdx.x;
+  long long prob = k / m, x = k % m;
+  long long i = prob * n + hb[x], h = hh[x];
+  int e1 = (int)hc[2 * h], e2 = (int)hc[2 * h + 1], j = threadIdx.x;
+  double ra = 0, rb = 0, rc = 0, rab = 0, rac = 0, rbc = 0, tabc = 0, Arc = 0, Brc = 0, Crb = 0;
+  double a1 = 0, a2 = 0, b1 = 0, b2 = 0, c1 = 0, c2 = 0, tau = 0;
+  if (j < 52) {
+    double d = (j != e1 && j != e2) ? 1.0 : 0.0;
+    a1 = A[IDX(i, j, e1)]; a2 = A[IDX(i, j, e2)]; b1 = B[IDX(i, j, e1)]; b2 = B[IDX(i, j, e2)];
+    c1 = C[IDX(i, j, e1)]; c2 = C[IDX(i, j, e2)];
+    ra = d * (ra_[V(i, j)] - a1 - a2); rb = d * (rb_[V(i, j)] - b1 - b2); rc = d * (rc_[V(i, j)] - c1 - c2);
+    rab = d * (rab_[V(i, j)] - a1 * b1 - a2 * b2); rac = d * (rac_[V(i, j)] - a1 * c1 - a2 * c2);
+    rbc = d * (rbc_[V(i, j)] - b1 * c1 - b2 * c2);
+    tabc = d * (rabc_[V(i, j)] - a1 * b1 * c1 - a2 * b2 * c2);
+    double c12 = C[IDX(i, e1, e2)], b12 = B[IDX(i, e1, e2)];
+    Arc = Arc_[V(i, j)] - a1 * rc_[V(i, e1)] - a2 * rc_[V(i, e2)] - AC[IDX(i, j, e1)] - AC[IDX(i, j, e2)]
+          + a2 * c12 + a1 * c12;
+    Brc = Brc_[V(i, j)] - b1 * rc_[V(i, e1)] - b2 * rc_[V(i, e2)] - BC[IDX(i, j, e1)] - BC[IDX(i, j, e2)]
+          + b2 * c12 + b1 * c12;
+    Crb = Crb_[V(i, j)] - c1 * rb_[V(i, e1)] - c2 * rb_[V(i, e2)] - BC[IDX(i, e1, j)] - BC[IDX(i, e2, j)]
+          + c2 * b12 + c1 * b12;
+    tau = AC[IDX(i, e1, j)] * b1 + AB[IDX(i, e1, j)] * c1 + AB[IDX(i, j, e1)] * c1
+        + AC[IDX(i, e2, j)] * b2 + AB[IDX(i, e2, j)] * c2 + AB[IDX(i, j, e2)] * c2;
+  }
+  double Sra = block_sum(s, ra, j), Srb = block_sum(s, rb, j), Src = block_sum(s, rc, j);
+  double Srab = block_sum(s, rab, j), Srac = block_sum(s, rac, j), Srbc = block_sum(s, rbc, j);
+  double Stabc = block_sum(s, tabc, j);
+  double dab = block_sum(s, ra * rb, j), dac = block_sum(s, ra * rc, j), dbc = block_sum(s, rb * rc, j);
+  double dabc = block_sum(s, ra * rb * rc, j);
+  double Xa = block_sum(s, rb * Arc, j), Xb = block_sum(s, ra * Brc, j), Xc = block_sum(s, ra * Crb, j);
+  double q1 = block_sum(s, rab * rc + rac * rb + rbc * ra, j);
+  double Tau = block_sum(s, tau, j);
+  double bc = block_sum(s, b1 * c2 + b2 * c1, j), ac = block_sum(s, a1 * c2 + a2 * c1, j);
+  double ab = block_sum(s, a1 * b2 + a2 * b1, j);
+  if (j == 0) {
+    double Ta = Sra / 2, Tb = Srb / 2, Tc = Src / 2, Tab = Srab / 2, Tac = Srac / 2, Tbc = Srbc / 2;
+    double tri = tri_[i] - Tau + A[IDX(i, e1, e2)] * bc + B[IDX(i, e1, e2)] * ac + C[IDX(i, e1, e2)] * ab;
+    out[k] = Ta * Tb * Tc - (Tc * (dab - Tab) + Tb * (dac - Tac) + Ta * (dbc - Tbc)) + 2 * dabc + Xa + Xb + Xc
+             - 2 * q1 + 4 * (Stabc / 2) - tri;
+  }
+}
+'''
+
+_mod = cupy.RawModule(code=_SRC)
+_add, _read = _mod.get_function("level_add"), _mod.get_function("level_read")
+
+
+class Plan:
+    """a Levels on the device: per level the hands of each board (CSR) and the (board, hand) list of heroes"""
+
+    def __init__(self, lev, hc):
+        import numpy as np
+        self.hc = cupy.asarray(np.ascontiguousarray(hc, dtype=np.int64).ravel())
+        self.levels = []
+        for runs, (b, hand) in lev.steps:
+            order = np.lexsort((np.zeros(len(b)), b))           # by board, keeping the order within the level
+            bb, hh = b[order], hand[order]
+            off = np.zeros(lev.n + 1, np.int64)
+            np.add.at(off, bb + 1, 1)
+            self.levels.append((cupy.asarray(np.cumsum(off)), cupy.asarray(hh.astype(np.int64)),
+                                cupy.asarray(b.astype(np.int64)), cupy.asarray(hand.astype(np.int64)), len(b)))
+
+
+def sweep(st, plan, n, H, nt, W, sv, P):
+    """the whole sweep for P problems on n boards: returns F per (problem, board, hand) of every level's heroes"""
+    import numpy as np
+    out = cupy.zeros(P * n * H)
+    Ws = [cupy.ascontiguousarray(w) for w in W] + [cupy.zeros(1)] * (3 - len(W))
+    f1, f2 = cupy.ascontiguousarray(sv), cupy.ascontiguousarray(1 - sv)
+    arrays = (st.A, st.B, st.C, st.AC, st.AB, st.BC, st.ra, st.rb, st.rc, st.rab, st.rac, st.rbc, st.rabc,
+              st.Arc, st.Brc, st.Crb, st.tri)
+    for off, hh, rb_, rh_, m in plan.levels:
+        args = (np.int32(nt), np.int32(n), np.int32(H), off, hh, plan.hc)
+        _add((P * n,), (64,), args + (f1,) + tuple(Ws) + arrays)
+        v = cupy.empty(P * m)
+        _read((P * m,), (64,), (np.int32(n), np.int32(m), rb_, rh_, plan.hc) + arrays + (v,))
+        slot = (cupy.arange(P)[:, None] * n + rb_[None]) * H + rh_[None]
+        out[slot.ravel()] += v
+        _add((P * n,), (64,), args + (f2,) + tuple(Ws) + arrays)
+    return out
