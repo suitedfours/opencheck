@@ -26,6 +26,7 @@
     "tree": {"$ref": "#/definitions/node"},
     "strategy": {"type": "object", "additionalProperties": {"type": "array"}},
     "strategy_file": {"type": "string"},
+    "strategy_shards": {"type": "string"},
     "solver": {"type": "object"}
   },
   "definitions": {

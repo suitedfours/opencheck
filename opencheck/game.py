@@ -5,6 +5,8 @@ matches the largest street amount, capped by the stack; bets and raises name the
 checked against the rules (who may fold, check, call, bet; when a street must end), and terminal payoffs come from
 the pot this module builds, not from anything in the file. All arithmetic is float64.
 """
+import os
+
 import numpy as np
 
 from .cards import COMBOS, NCOMBO, HandList, cards as parse_cards, parse_range
@@ -264,9 +266,11 @@ class Game:
             return
         for c in n.kids:
             self._attach(c, src)
-        if n.id not in src:
-            return
-        a = np.asarray(src[n.id], dtype=np.float64)
+        if n.id in src:
+            self._attach_one(n, src[n.id])
+
+    def _attach_one(self, n, a):
+        a = np.asarray(a, dtype=np.float64)
         want = (52,) * n.depth + (len(n.acts), self.H)
         if a.shape != want:
             raise FormatError(f"strategy for node {n.id}: shape {a.shape}, want {want}")
@@ -298,4 +302,10 @@ class Game:
 def load(path, adapter="opencheck"):
     from .adapters import get
     doc, arrays = get(adapter).load(path)
+    if "strategy_shards" in doc and arrays is None:
+        from .shards import attach
+        g = Game(doc, strategies=False)
+        attach(g, os.path.join(os.path.dirname(os.path.abspath(path)), doc["strategy_shards"]))
+        g.symmetry = Symmetry.trivial(g.H)
+        return g, doc
     return Game(doc, arrays=arrays), doc

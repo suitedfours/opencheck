@@ -60,8 +60,6 @@ More options:
 - `--best-response br.npz` saves each player's counter-strategy: `s<node>` holds the best action per runout and
   hand, -1 where no runout goes.
 - `--exact` also works the answer out in exact fractions and prints the difference. It's for small spots only.
-- `--jobs N` walks the runouts of the first card dealt (the turn of a flop spot, the river of a turn spot) in N
-  processes, one card at a time. Linux and macOS.
 
 The tests check the hand evaluator against every 5-card hand, the showdown math and a preflop all-in against brute
 force, the float64 result against exact fractions, the suit shortcuts against walking every runout, and that bad
@@ -147,6 +145,12 @@ One JSON document:
   indexed by the dealt cards; cards dealt together are indexed in increasing order. Big strategies can go in
   `strategy_file`: an `.npz` next to the JSON holding the same arrays as `s<node>`. Rows are normalized, and a
   hand whose row sums to 0 plays every action equally.
+- **strategy_shards** (instead of strategy or strategy_file, for strategies too big for memory): a folder next to
+  the JSON with `root.npz` (`s<node>` for the nodes before the first deal) and one `<card>.npz` per first dealt
+  card, like `Kh.npz`, holding every later node's array with that card's axis taken off (`[actions, hands]` right
+  after it, `[52, actions, hands]` a street later). float32 or float64. A card with no file is read from one a
+  suit swap maps it to, the way solvers store one card per suit class. Files are read as the walk reaches them,
+  so `--jobs` workers each hold one card's strategies.
 - **solver** (optional): the solver's own numbers (`claimed_gain_pct_pot` per player, `claimed_mean_pct_pot` or
   `claimed_br`), printed next to the checker's.
 
