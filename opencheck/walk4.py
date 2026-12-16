@@ -1,0 +1,532 @@
+"""4 players: the tree walked a street at a time, every node of the street and every runout under it at once.
+
+Same values as walk.Walk (each player's counterfactual value for every hand under the file's strategies, and under a
+best response to the others), the same node gains, worked out in a different order:
+
+- Chips are charged where they go in. A player's payoff at a terminal is what they win there minus what they put in.
+  The second part is charged at the decision where the chips go in: action a of player p at node n puts in d chips,
+  so it adds -d * W_p(n) to p's values under a, where W_p(n)[h] is the weight of the other players' deals that go
+  with p's hand h at n. Below n, the other players' strategies and the cards to come add up to 1 for every deal, so
+  that's the same total (contributions before the root are charged with W_p at the root). Terminals then only need
+  what each player still in wins, and a player who has folded needs nothing below the fold. Every node's best
+  response gain is unchanged: all of p's actions at n are shifted by the same chips already in.
+- Each street's nodes are walked level by level: reaches top down, then values bottom up, for every runout of the
+  street at once (all the river subtrees of a turn card, on all 48 river cards, are one walk).
+- Turn cards are walked one at a time, so a sharded strategy is read one card file at a time. A turn card that has
+  no file of its own is read through a suit swap (opencheck.shards); when the reach entering the turn doesn't change
+  under that swap (the ranges and every strategy before the turn, compared entry by entry), its values are the
+  swapped values of the card it's read from, and it isn't walked again.
+
+The terminal values come from opencheck.four (closed form, float64), on the GPU when four.use_gpu() was called."""
+import os
+import sys
+import time
+from math import comb
+
+import numpy as np
+
+from .showdown import Payout
+from .walk import Walk, strategy_rows
+
+
+ON = None           # None: on the GPU only (four.use_gpu()); True: always; False: never (walk.Walk instead)
+
+
+def wanted():
+    from . import four
+    return ON if ON is not None else four.xp is not np
+
+
+class Street:
+    """the nodes of one street below some roots, numbered in breadth-first order: decision nodes with their
+    children, and the street's ends (terminals and deals). Each level (decision nodes the same number of steps
+    below a root) as arrays: D the nodes, P their players, K [n, A] the children (V, a row of zeros, past the
+    last action), d [n, A] the chips each action puts in."""
+
+    def __init__(self, roots):
+        self.nodes = list(roots)
+        self.roots = list(range(len(roots)))
+        frontier, levels, kids = list(self.roots), [], {}
+        while frontier:
+            nxt, level = [], []
+            for i in frontier:
+                n = self.nodes[i]
+                if n.kind != "dec":
+                    continue
+                level.append(i)
+                ks = []
+                for c in n.kids:
+                    self.nodes.append(c)
+                    ks.append(len(self.nodes) - 1)
+                kids[i] = ks
+                nxt += ks
+            if level:
+                levels.append(level)
+            frontier = nxt
+        V = len(self.nodes)
+        self.ends = [i for i, n in enumerate(self.nodes) if n.kind == "end"]
+        self.deals = [i for i, n in enumerate(self.nodes) if n.kind == "deal"]
+        self.levels = []
+        for level in levels:
+            A = max(len(kids[i]) for i in level)
+            lv = _Level()
+            lv.D = np.array(level)
+            lv.ids = np.array([self.nodes[i].id for i in level])
+            lv.P = np.array([self.nodes[i].player for i in level])
+            lv.K = np.full((len(level), A), V)
+            lv.d = np.zeros((len(level), A))
+            for j, i in enumerate(level):
+                lv.K[j, :len(kids[i])] = kids[i]
+                lv.d[j, :len(kids[i])] = charges(self.nodes[i])
+            lv.nodes = [self.nodes[i] for i in level]
+            lv.charged = lv.d.max(1) > 0
+            self.levels.append(lv)
+        self._dev = {}
+
+    def dev(self, xp):
+        """the level arrays on the array module xp"""
+        if xp not in self._dev:
+            self._dev[xp] = [dict(D=xp.asarray(lv.D), P=xp.asarray(lv.P), K=xp.asarray(lv.K), d=xp.asarray(lv.d),
+                                  valid=xp.asarray(lv.K < len(self.nodes)), ar=xp.arange(len(lv.D)))
+                             for lv in self.levels]
+        return self._dev[xp]
+
+
+class _Level:
+    pass
+
+
+def charges(n):
+    """chips the acting player puts in with each action at decision node n"""
+    p = n.player
+    return [c.total[p] - n.total[p] for c in n.kids]
+
+
+class Walk4(Walk):
+    """drop-in for walk.Walk with 4 players (no best-response export, no parallel processes)"""
+
+    def __init__(self, game, symmetry):
+        super().__init__(game, symmetry, keep_best=False)
+        self.turn_maps = _turn_maps(game)
+        self.timing = {}                            # seconds by part (GPU kernels included once they finish)
+        self._streets = {}
+        self.cache = None                           # a strategy reader for the GPU (shards), else game.strat
+        if _xp() is not np:
+            first = next((n for n in game.decisions() if n.depth >= 1), None)
+            from .shards import Lazy
+            if first is not None and isinstance(game.strat[first.id], Lazy):
+                self.cache = ShardCache(game, game.strat[first.id].s)
+
+    def run(self, jobs=1):
+        g = self.g
+        W = self.hand_weights()                     # W_p at the root: charges for the chips in before the root
+        R = self.reach()
+        ev, br = self._street([g.root], self.root, _xp().asarray(R[None]), np.ones(1))
+        ev, br = _host(ev[0, 0]), _host(br[0, 0])
+        ch = g.contrib0[:, None] * W
+        if os.environ.get("OPENCHECK_TIMING"):
+            print("walk4 seconds: " + ", ".join(f"{k} {v:.2f}" for k, v in self.timing.items()), file=sys.stderr)
+        return ev - ch, br - ch
+
+    # ---- one street ----
+    def _street(self, roots, ro, R, w):
+        """roots: first nodes of a street, R [roots, N, k, H] their reaches on the rows of ro, w [N] each row's chance
+        weight (for node gains) -> ev, br [roots, N, k, H]. Roots are walked in groups that fit STREET_BYTES."""
+        g, k, H, xp = self.g, self.g.k, self.g.H, _xp()
+        N = len(ro)
+        sizes = [_size(r) for r in roots]
+        budget = STREET_BYTES if xp is np else min(STREET_BYTES_GPU, xp.cuda.Device().mem_info[0] // 4)
+        out_e, out_b = xp.zeros((len(roots), N, k, H)), xp.zeros((len(roots), N, k, H))
+        lo = 0
+        while lo < len(roots):
+            hi, tot = lo, 0
+            while hi < len(roots) and (hi == lo or (tot + sizes[hi]) * N * k * H * 8 * 3 <= budget):
+                tot += sizes[hi]
+                hi += 1
+            e, b = self._group(roots[lo:hi], ro, R[lo:hi], w)
+            out_e[lo:hi], out_b[lo:hi] = e, b
+            lo = hi
+        return out_e, out_b
+
+    def _plan(self, roots):
+        key = tuple(id(r) for r in roots)
+        st = self._streets.get(key)
+        if st is None:
+            st = self._streets[key] = Street(roots)
+        return st
+
+    def _group(self, roots, ro, R, w):
+        g, k, H, xp = self.g, self.g.k, self.g.H, _xp()
+        st = self._plan(roots)
+        V, N = len(st.nodes), len(ro)
+        wd = xp.asarray(w)
+        dev = st.dev(xp)
+        Rn = xp.zeros((V + 1, N, k, H))                               # row V: zeros, for missing children
+        Rn[:len(roots)] = R
+        sig = []
+        t0 = _clock()
+        for lv, dv in zip(st.levels, dev):                            # reaches, top down
+            s = self._strategies(lv, ro)                              # [n, N, A, H]
+            sig.append(s)
+            for a in range(lv.K.shape[1]):
+                c = dv["K"][:, a]
+                Rn[c] = Rn[dv["D"]]
+                Rn[c, :, dv["P"]] *= s[:, :, a]
+            Rn[V] = 0.0
+        self._tick("reach", t0)
+        EV, BR = xp.zeros((V + 1, N, k, H)), xp.zeros((V + 1, N, k, H))
+        Wn = xp.zeros((V + 1, N, H))                                   # W_p(n) of the player acting at n
+        self._terminals(st, ro, Rn, EV, Wn)
+        BR[:V] = EV[:V]
+        for m in sorted({st.nodes[i].m for i in st.deals}):           # the next streets
+            idx = [i for i in st.deals if st.nodes[i].m == m]
+            self._deals(st, idx, ro, Rn, w, EV, BR, m)
+        t0 = _clock()
+        for lv, dv, s in reversed(list(zip(st.levels, dev, sig))):    # values, bottom up
+            for lo in range(0, len(lv.D), LEVEL_NODES):
+                sl = slice(lo, lo + LEVEL_NODES)
+                D, P, K, ar = dv["D"][sl], dv["P"][sl], dv["K"][sl], dv["ar"][:len(dv["D"][sl])]
+                E, B = EV[K], BR[K]                                   # [n, A, N, k, H]
+                Ep, Bp = E[ar, :, :, P], B[ar, :, :, P]               # [n, A, N, H]: the acting player's
+                if lv.charged[sl].any():
+                    ch = dv["d"][sl][:, :, None, None] * Wn[D][:, None]
+                    Ep, Bp = Ep - ch, Bp - ch
+                st_ = xp.moveaxis(s[sl], 2, 1)                        # [n, A, N, H]
+                ev, br = E.sum(1), B.sum(1)
+                ev[ar, :, P] = (st_ * Ep).sum(1)
+                mine = (st_ * Bp).sum(1)
+                brp = xp.where(dv["valid"][sl][:, :, None, None], Bp, -xp.inf).max(1)
+                br[ar, :, P] = brp
+                EV[D], BR[D] = ev, br
+                gain = (Rn[D][ar, :, P] * (brp - mine)).sum(-1) @ wd
+                np.add.at(self.loss, lv.ids[sl], _host(gain))
+        self._tick("values", t0)
+        return EV[:len(roots)], BR[:len(roots)]
+
+    def _strategies(self, lv, ro):
+        """[n, N, A, H]: each node's strategy rows on the rows of ro, normalized, zero past a node's last action"""
+        xp = _xp()
+        if self.cache is not None:
+            return self.cache.rows(lv, ro)
+        A = lv.K.shape[1]
+        out = np.zeros((len(lv.nodes), len(ro), A, self.g.H))
+        for j, n in enumerate(lv.nodes):
+            out[j, :, :len(n.kids)] = strategy_rows(self.g.strat[n.id], ro.dealt)
+        return xp.asarray(out)
+
+    def _terminals(self, st, ro, Rn, EV, Wn):
+        """EV at the street's terminals (what each player still in wins) and W_p(n) at the decision nodes where the
+        acting player can put chips in"""
+        g, k, xp = self.g, self.g.k, _xp()
+        t0 = _clock()
+        ends = [(i, st.nodes[i].pay) for i in st.ends]
+        charged = [(i, n.player) for lv in st.levels for i, n, c in zip(lv.D, lv.nodes, lv.charged) if c]
+        if xp is not np and FOURK:
+            from . import fourk
+            fourk.ends(ro, Rn, EV, ends, self.hero)
+            fourk.weights(ro, Rn, Wn, charged, self.hero)
+        else:
+            from .four import values4
+            hero = self.hero[None] & ro.live[:, None, :]
+            Rs, pays, heroes = [], [], []
+            for i, pay in ends:
+                Rs.append(Rn[i])
+                pays.append(Payout(pay.active, np.zeros(k), pay.pots))
+                heroes.append(hero & np.asarray(pay.active)[None, :, None])
+            for i, p in charged:
+                Rs.append(Rn[i])
+                pays.append(Payout(np.eye(k, dtype=bool)[p], np.zeros(k), [((p,), 1.0)]))
+                heroes.append(hero & np.eye(k, dtype=bool)[p][None, :, None])
+            if Rs:
+                vals = values4(ro.levels, ro.hc, Rs, pays, heroes)
+                for j, (i, _) in enumerate(ends):
+                    EV[i] = np.where(heroes[j], vals[j], 0.0)
+                for j, (i, p) in enumerate(charged):
+                    v = np.where(heroes[len(ends) + j], vals[len(ends) + j], 0.0)
+                    Wn[i] = v[:, p]
+        self._tick("terminals", t0)
+
+    def _tick(self, key, t0):
+        self.timing[key] = self.timing.get(key, 0.0) + _clock() - t0
+
+    def _deals(self, st, idx, ro, Rn, w, EV, BR, m):
+        """deal nodes idx of street st (all dealing m cards): their values from the next street, every card set"""
+        k, H, xp = self.g.k, self.g.H, _xp()
+        d = ro.next(m)
+        left = comb(d.unseen - 2 * k, m)
+        nodes = [st.nodes[i] for i in idx]
+        for n in nodes:
+            per = self.rows.setdefault(n.depth + n.m, {})
+            per[id(n)] = per.get(id(n), 0) + len(d)
+        ev, br = xp.zeros((len(idx), len(ro), k, H)), xp.zeros((len(idx), len(ro), k, H))
+        if self.progress is not None and nodes[0].depth == 0 and m == 1:
+            self.progress.total = len(d)
+        if m == 1 and ro.ncards == 3:                                  # turn cards one at a time
+            pieces = self._turns(d, idx, nodes, Rn, w, left)
+        else:
+            pieces = []
+            for child, sl in d.chunks():
+                par = d.parent[sl]
+                Rc = Rn[idx][:, par] * xp.asarray(child.live)[None, :, None, :]
+                e, b = self._street([n.child for n in nodes], child, Rc, w[par] * d.orbit[sl] / left)
+                pieces.append((sl, e, b))
+        for sl, e, b in pieces:
+            _add(d, ev, e, sl)
+            _add(d, br, b, sl)
+        for j, i in enumerate(idx):
+            EV[i] = _symmetrize(d, ev[j]) / left
+            BR[i] = _symmetrize(d, br[j]) / left
+
+    def _turns(self, d, idx, nodes, Rn, w, left):
+        """turn cards one at a time; a card read through a suit swap of a card already walked reuses its values"""
+        xp = _xp()
+        done, out = {}, []
+        cards = [int(c) for c in d.dealt[:, -1]]
+        walked = set(cards)
+        mapped = lambda r: cards[r] in self.turn_maps and self.turn_maps[cards[r]][0] in walked
+        todo = sorted(range(len(d)), key=mapped)                      # the cards walked first, then their images
+        for at, r in enumerate(todo):
+            if self.cache is not None:
+                ahead = [cards[x] for x in todo[at + 1:] if not mapped(x)]
+                if ahead:
+                    self.cache.prefetch(ahead[0])
+            sl = slice(r, r + 1)
+            card = cards[r]
+            src = self.turn_maps.get(card)
+            if src is not None and src[0] in done:
+                e, b, loss = done[src[0]]
+                hm = xp.asarray(src[1])
+                out.append((sl, e[..., hm], b[..., hm]))
+                self.loss += loss
+            else:
+                child = d.make(sl)
+                par = d.parent[sl]
+                Rc = Rn[idx][:, par] * xp.asarray(child.live)[None, :, None, :]
+                before = self.loss.copy()
+                e, b = self._street([n.child for n in nodes], child, Rc, w[par] * d.orbit[sl] / left)
+                done[card] = (e, b, self.loss - before)
+                out.append((sl, e, b))
+            if self.progress is not None:
+                self.progress.add(1)
+        return out
+
+
+STREET_BYTES_GPU = 2 ** 34   # the same on the GPU, at most a quarter of its free memory
+LEVEL_NODES = 128           # decision nodes of one level whose values are combined at once
+FOURK = True                # on the GPU: terminal values from opencheck.fourk's kernel (else four.values4)
+STREET_BYTES = 2 ** 31      # reaches and values of one group of a street's roots (three arrays of nodes x rows)
+
+
+def _size(n):
+    """nodes of n's street below n (n included)"""
+    if n.kind != "dec":
+        return 1
+    return 1 + sum(_size(c) for c in n.kids)
+
+
+def _clock():
+    xp = _xp()
+    if xp is not np:
+        xp.cuda.Device().synchronize()
+    return time.perf_counter()
+
+
+def _xp():
+    from . import four
+    return four.xp
+
+
+def _host(a):
+    return a.get() if hasattr(a, "get") else a
+
+
+def _add(d, acc, v, sl):
+    """acc [J, N, k, H] += the child rows sl of v [J, n, k, H], onto their parents, times their orbit sizes"""
+    xp = _xp()
+    par = d.parent[sl]
+    vv = v * xp.asarray(d.orbit[sl])[None, :, None, None] if d.symmetric else v
+    for u in np.unique(par):
+        acc[:, int(u)] += vv[:, par == u].sum(1)
+
+
+def _symmetrize(d, a):
+    if not d.symmetric:
+        return a
+    xp = _xp()
+    return xp.asarray(d.symmetrize(_host(a)))
+
+
+def _turn_maps(g):
+    """{turn card: (card whose values it takes, hand index map)} for flop spots whose turn cards are read from
+    strategy shards through suit swaps, when the reach entering the turn is the same under the swap: the ranges and
+    every flop strategy, entry by entry. Empty when that doesn't hold (then every turn card is walked)."""
+    if len(g.board) != 3 or not g.ndeal:
+        return {}
+    first = next((n for n in g.decisions() if n.depth == 1), None)
+    if first is None:
+        return {}
+    from .shards import Lazy
+    lazy = g.strat[first.id]
+    if not isinstance(lazy, Lazy):
+        return {}
+    sh = lazy.s
+    out = {}
+    for c in range(52):
+        if c in g.board or c in sh.have:
+            continue
+        src, cm, hm = sh.source(c)
+        if not (g.r0[:, hm] == g.r0).all():
+            continue
+        if all((g.strat[n.id][:, hm] == g.strat[n.id]).all() for n in g.decisions() if n.depth == 0):
+            out[c] = (src, hm)
+    return out
+
+
+class ShardCache:
+    """Strategy shards on the GPU, one first-card file at a time: the whole file is read once (stored members are
+    copied out of the zip as they are; compressed ones go through numpy), checked like shards.Shards.block (shape,
+    finite, not negative, row sums toward strategy_sum_dev) and normalized like walk.strategy_rows, in float64.
+    Nodes before the first deal come from the game's in-memory strategies."""
+
+    def __init__(self, game, shards):
+        self.g, self.sh = game, shards
+        self.card, self.groups, self.at = None, {}, {}
+        self._next = None
+
+    def prefetch(self, card):
+        """start reading the file card's strategies come from, in a thread"""
+        import threading
+        src = self.sh.source(card)[0]
+        if self._next is not None and self._next[0] == src:
+            return
+        box = {}
+        th = threading.Thread(target=lambda: box.setdefault("raw", np.fromfile(self.sh.have[src], np.uint8)))
+        th.start()
+        self._next = (src, th, box)
+
+    def _load(self, card):
+        import cupy
+        import zipfile
+        src, cm, hm = self.sh.source(card)
+        self.card, self.cm, self.hm = card, cm, hm
+        if self.groups.get("src") == src:
+            return
+        path = self.sh.have[src]
+        if self._next is not None and self._next[0] == src:
+            self._next[1].join()
+            raw = self._next[2]["raw"]
+        else:
+            raw = np.fromfile(path, np.uint8)
+        self._next = None
+        want = {n.id: n for n in self.g.decisions() if n.depth >= 1}
+        H = self.g.H
+        members = []                                   # (node, shape, byte offset in raw or None, array if read)
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                if not info.filename.startswith("s") or not info.filename.endswith(".npy"):
+                    continue
+                node = int(info.filename[1:-4])
+                if node not in want:
+                    continue
+                if info.compress_type == zipfile.ZIP_STORED:
+                    at = info.header_offset
+                    name_len = int.from_bytes(raw[at + 26:at + 28].tobytes(), "little")
+                    extra_len = int.from_bytes(raw[at + 28:at + 30].tobytes(), "little")
+                    start = at + 30 + name_len + extra_len
+                    import io
+                    f = io.BytesIO(raw[start:start + min(info.file_size, 4096)].tobytes())
+                    version = np.lib.format.read_magic(f)
+                    read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
+                    shape, fortran, dtype = read(f)
+                    if fortran or dtype not in (np.float32, np.float64):
+                        a = np.load(z.open(info), allow_pickle=False)
+                        members.append((node, a.shape, None, a))
+                    else:
+                        members.append((node, shape, (start + f.tell(), dtype), None))
+                else:
+                    a = np.load(z.open(info), allow_pickle=False)
+                    members.append((node, a.shape, None, a))
+        missing = set(want) - {m[0] for m in members}
+        if missing:
+            from .shards import ShardError
+            from .cards import card_str
+            raise ShardError(f"{card_str(src)}.npz: no strategy for node {min(missing)}")
+        draw = cupy.asarray(raw)
+        groups, at = {}, {}
+        by_a = {}
+        for node, shape, where, arr in members:
+            n = want[node]
+            expect = (52,) * (n.depth - 1) + (len(n.acts), H)
+            if tuple(shape) != expect:
+                from .shards import ShardError
+                from .cards import card_str
+                raise ShardError(f"{card_str(src)}.npz node {node}: shape {tuple(shape)}, want {expect}")
+            by_a.setdefault(len(n.acts), []).append((node, shape, where, arr))
+        for A, ms in by_a.items():
+            nrows = [int(np.prod(sh[:-2])) if len(sh) > 2 else 1 for _, sh, _, _ in ms]
+            buf = cupy.empty((sum(nrows), A, H), np.float64)
+            row = 0
+            for (node, shape, where, arr), nr in zip(ms, nrows):
+                if where is None:
+                    buf[row:row + nr] = cupy.asarray(np.asarray(arr, np.float64).reshape(nr, A, H))
+                else:
+                    off, dt = where
+                    nb = nr * A * H * np.dtype(dt).itemsize
+                    tmp = cupy.empty(nr * A * H, dt)
+                    tmp.view(np.uint8)[:] = draw[off:off + nb]
+                    buf[row:row + nr] = tmp.reshape(nr, A, H)
+                at[node] = (A, row)
+                row += nr
+            if not bool(cupy.isfinite(buf).all()):
+                from .shards import ShardError
+                raise ShardError(f"strategy file for card {src}: not a finite probability")
+            if bool((buf < -1e-12).any()):
+                from .shards import ShardError
+                raise ShardError(f"strategy file for card {src}: not a finite probability")
+            x = cupy.maximum(buf, 0.0)
+            tot = x.sum(1, keepdims=True)
+            pos = tot > 0
+            if bool(pos.any()):
+                self.g.sum_dev = max(self.g.sum_dev, float(cupy.abs(tot - 1.0)[pos].max()))
+            groups[A] = cupy.where(pos, x / cupy.where(pos, tot, 1.0), 1.0 / A)
+        del draw
+        groups["src"] = src
+        self.groups, self.at = groups, at
+
+    def rows(self, lv, ro):
+        """[n, N, A, H] for the decision nodes of level lv on the rows of ro"""
+        import cupy
+        N, H, Am = len(ro), self.g.H, lv.K.shape[1]
+        out = cupy.zeros((len(lv.nodes), N, Am, H))
+        if lv.nodes[0].depth == 0:
+            for j, n in enumerate(lv.nodes):
+                out[j, :, :len(n.kids)] = cupy.asarray(strategy_rows(self.g.strat[n.id], ro.dealt))
+            return out
+        first = ro.dealt[:, 0]
+        assert (first == first[0]).all(), "one first card at a time"
+        if self.card != int(first[0]) or self.groups.get("src") is None:
+            self._load(int(first[0]))
+        later = ro.dealt[:, 1:]
+        if self.cm is not None:
+            later = self.cm[later]
+        by_a = {}
+        for j, n in enumerate(lv.nodes):
+            A, row = self.at[n.id]
+            r = row + (_flat(later[:, :n.depth - 1]) if n.depth > 1 else np.zeros(N, np.int64))
+            by_a.setdefault(A, ([], []))
+            by_a[A][0].append(j)
+            by_a[A][1].append(r)
+        for A, (js, rs) in by_a.items():
+            g = self.groups[A][cupy.asarray(np.stack(rs))]            # [n_A, N, A, H]
+            if self.hm is not None:
+                g = g[..., cupy.asarray(self.hm)]
+            out[cupy.asarray(js), :, :A] = g
+        return out
+
+
+def _flat(cards):
+    """row index into a [52] * d block for dealt cards [N, d]"""
+    out = np.zeros(len(cards), np.int64)
+    for j in range(cards.shape[1]):
+        out = out * 52 + cards[:, j]
+    return out
