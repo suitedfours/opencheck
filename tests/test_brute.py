@@ -4,12 +4,13 @@ reopen the betting or don't, folds), uneven stacks and side pots, dead money, ov
 weighted ranges, the hand columns in a random order, and half the turns and flops on one- or two-suit boards with
 ranges and strategies that suit swaps leave unchanged, so the suit-isomorphic walk is checked too.
 
-python3 tests/test_brute.py [SPOTS] [SEED]"""
+python3 tests/test_brute.py [SPOTS] [SEED] [--players 5,6]"""
 import itertools, os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import brute
+from opencheck import walk
 from opencheck.game import Game
 
 NAMES = [r + s for r in brute.RANKS for s in brute.SUITS]
@@ -157,35 +158,49 @@ def brute_id(h):
     return a * 51 - a * (a - 1) // 2 + (b - a - 1)
 
 
-def run(n=40, seed=11):
+def run(n=40, seed=11, players=None):
     rng = np.random.default_rng(seed)
     plan = [(2, 5), (3, 5), (4, 5), (5, 5), (6, 5), (2, 4), (3, 4), (4, 4), (2, 3), (3, 3)]
+    if players:                                     # only these table sizes, rivers and turns
+        plan = [(k, nb) for nb in (5, 4) for k in players]
     worst, done, syms = 0.0, 0, 0
     for i in range(n):
         k, nboard = plan[i % len(plan)]
         doc, arrays, cols = random_spot(rng, k, nboard, sym=nboard < 5 and i % 20 >= 10)
-        g = Game(doc, arrays=arrays)
-        syms += len(g.symmetry) > 1
+        syms += len(Game(doc, arrays=arrays).symmetry) > 1
+        results = []
         try:
-            r = g.check()
+            # 5 and 6 players: the showdown sums (the CPU default) and the deal products (deals.py, the GPU default)
+            for deals in ((False, True) if k > 4 else (None,)):
+                walk.DEALS = deals
+                results.append(Game(doc, arrays=arrays).check())
         except Exception as e:
             if "no deal" in str(e):
                 continue
             raise
+        finally:
+            walk.DEALS = None
         EV, BR = brute.Spot(doc, arrays, cols).solve()
         pot = doc["game"]["pot"]
-        for p in range(k):
-            d = max(abs(float(EV[p]) - r["ev"][p]), abs(float(BR[p]) - r["br"][p]))
-            assert d <= 1e-12 * pot and d <= r["error_bound_chips"][p], (i, k, nboard, p, float(EV[p]), r["ev"][p],
-                                                                          float(BR[p]), r["br"][p])
-            worst = max(worst, d / pot)
+        for r in results:
+            for p in range(k):
+                d = max(abs(float(EV[p]) - r["ev"][p]), abs(float(BR[p]) - r["br"][p]))
+                assert d <= 1e-12 * pot and d <= r["error_bound_chips"][p], (i, k, nboard, p, float(EV[p]),
+                                                                              r["ev"][p], float(BR[p]), r["br"][p])
+                worst = max(worst, d / pot)
         done += 1
     return done, worst, syms
 
 
 if __name__ == "__main__":
+    players = None
+    if "--players" in sys.argv:                     # e.g. --players 5,6
+        i = sys.argv.index("--players")
+        players = [int(x) for x in sys.argv[i + 1].split(",")]
+        del sys.argv[i:i + 2]
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 40
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 11
-    done, worst, syms = run(n, seed)
+    done, worst, syms = run(n, seed, players)
+    sizes = ", ".join(map(str, players)) + " players, turns and rivers" if players else "2-6 players, flops to rivers"
     print(f"against a separate brute-force best response: {done} random spots ({syms} with suit symmetry), "
-          f"2-6 players, flops to rivers; worst {worst:.1e} of the pot")
+          f"{sizes}; worst {worst:.1e} of the pot")
