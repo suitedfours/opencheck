@@ -50,6 +50,12 @@ def case(rng, nboard, H, pays_kind):
 
 
 def main():
+    try:
+        import cupy
+        cupy.cuda.runtime.getDeviceCount()
+    except Exception:
+        print("fourk: skipped (no CuPy or no GPU)")
+        return
     rng = np.random.default_rng(7)
     worst = 0.0
     for nboard in (5, 4, 3):

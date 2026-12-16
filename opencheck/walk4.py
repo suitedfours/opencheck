@@ -63,6 +63,7 @@ class Street:
             if level:
                 levels.append(level)
             frontier = nxt
+        self.kids = kids
         V = len(self.nodes)
         self.ends = [i for i, n in enumerate(self.nodes) if n.kind == "end"]
         self.deals = [i for i, n in enumerate(self.nodes) if n.kind == "deal"]
@@ -242,8 +243,17 @@ class Walk4(Walk):
         charged = [(i, n.player) for lv in st.levels for i, n, c in zip(lv.D, lv.nodes, lv.charged) if c]
         if xp is not np and FOURK:
             from . import fourk
-            fourk.ends(ro, Rn, EV, ends, self.hero)
-            fourk.weights(ro, Rn, Wn, charged, self.hero)
+            # W_p(n) is the sum p's sweep reaches at a showdown right below n once every hand is in: read it there
+            wat, rest = {}, []
+            for i, p in charged:
+                kid = next((c for c in st.kids[int(i)] if st.nodes[c].kind == "end" and st.nodes[c].pay.active[p]
+                            and sum(st.nodes[c].pay.active) >= 2 and (c, p) not in wat), None)
+                if kid is None:
+                    rest.append((i, p))
+                else:
+                    wat[kid, p] = int(i)
+            fourk.ends(ro, Rn, EV, ends, self.hero, Wn, wat)
+            fourk.weights(ro, Rn, Wn, rest, self.hero)
         else:
             from .four import values4
             hero = self.hero[None] & ro.live[:, None, :]
@@ -438,41 +448,50 @@ class ShardCache:
         self.card, self.groups, self.at = None, {}, {}
         self.timing = {}
         self._next = None
+        self.want = {n.id: n for n in game.decisions() if n.depth >= 1}
+        self._npy = {}                              # node -> (.npy header length, its bytes, shape)
+        self._pinned = None                         # (page-locked host buffer, bytes) the files are read into
+        self.depth = {i: n.depth for i, n in self.want.items()}
 
     def prefetch(self, card):
-        """start reading the file card's strategies come from, in a thread"""
+        """start reading the file card's strategies come from, in a thread (into one host array per action count)"""
         import threading
         src = self.sh.source(card)[0]
         if self._next is not None and self._next[0] == src:
             return
         box = {}
-        th = threading.Thread(target=lambda: box.setdefault("raw", np.fromfile(self.sh.have[src], np.uint8)))
+
+        def work():
+            import cupy
+            try:
+                with cupy.cuda.Stream(non_blocking=True) as stream:     # overlaps the walk's kernels
+                    box["out"] = self._device(src, *self._host(src))
+                    stream.synchronize()
+            except Exception as e:                      # raised again when the card is walked
+                box["err"] = e
+        th = threading.Thread(target=work)
         th.start()
         self._next = (src, th, box)
 
-    def _load(self, card):
-        t0 = _clock()
-        self._load1(card)
-        self.timing["load"] = self.timing.get("load", 0.0) + _clock() - t0
-
-    def _load1(self, card):
-        import cupy
+    def _host(self, src):
+        """file src read and laid out (runs in the prefetch thread): the file's bytes on the GPU, and per action
+        count A the members to copy out of it: [(node, rows, byte offset or None, array numpy had to read)]"""
+        import io
         import zipfile
-        src, cm, hm = self.sh.source(card)
-        self.card, self.cm, self.hm = card, cm, hm
-        if self.groups.get("src") == src:
-            return
+        import cupy
+        from .cards import card_str
+        from .shards import ShardError
         path = self.sh.have[src]
-        if self._next is not None and self._next[0] == src:
-            self._next[1].join()
-            raw = self._next[2]["raw"]
-        else:
-            raw = np.fromfile(path, np.uint8)
-        self._next = None
-        want = {n.id: n for n in self.g.decisions() if n.depth >= 1}
-        self.depth = {i: n.depth for i, n in want.items()}
+        size = os.path.getsize(path)
+        if self._pinned is None or self._pinned[1] < size:      # page-locked: the upload overlaps and frees the GIL
+            mem = cupy.cuda.alloc_pinned_memory(size)
+            self._pinned = (mem, size)
+        raw = np.frombuffer(self._pinned[0], np.uint8, size)
+        with open(path, "rb") as f:
+            f.readinto(memoryview(raw))
+        want = self.want
         H = self.g.H
-        members = []                                   # (node, shape, byte offset in raw or None, array if read)
+        plan, seen = {}, set()
         with zipfile.ZipFile(path) as z:
             for info in z.infolist():
                 if not info.filename.startswith("s") or not info.filename.endswith(".npy"):
@@ -480,70 +499,100 @@ class ShardCache:
                 node = int(info.filename[1:-4])
                 if node not in want:
                     continue
+                n = want[node]
+                expect = (52,) * (n.depth - 1) + (len(n.acts), H)
+                where = arr = None
                 if info.compress_type == zipfile.ZIP_STORED:
-                    at = info.header_offset
-                    name_len = int.from_bytes(raw[at + 26:at + 28].tobytes(), "little")
-                    extra_len = int.from_bytes(raw[at + 28:at + 30].tobytes(), "little")
-                    start = at + 30 + name_len + extra_len
-                    import io
-                    f = io.BytesIO(raw[start:start + min(info.file_size, 4096)].tobytes())
-                    version = np.lib.format.read_magic(f)
-                    read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
-                    shape, fortran, dtype = read(f)
-                    if fortran or dtype not in (np.float32, np.float64):
-                        a = np.load(z.open(info), allow_pickle=False)
-                        members.append((node, a.shape, None, a))
+                    o = info.header_offset
+                    start = (o + 30 + int.from_bytes(raw[o + 26:o + 28].tobytes(), "little")
+                             + int.from_bytes(raw[o + 28:o + 30].tobytes(), "little"))
+                    head = raw[start:start + 128].tobytes()
+                    known = self._npy.get(node)             # the .npy header seen in an earlier file, if the same
+                    if known is not None and head[:known[0]] == known[1]:
+                        shape, fortran, dtype, hlen = known[2], False, np.dtype(np.float32), known[0]
                     else:
-                        members.append((node, shape, (start + f.tell(), dtype), None))
+                        f = io.BytesIO(raw[start:start + min(info.file_size, 4096)].tobytes())
+                        version = np.lib.format.read_magic(f)
+                        read = np.lib.format.read_array_header_1_0 if version == (1, 0) else np.lib.format.read_array_header_2_0
+                        shape, fortran, dtype = read(f)
+                        hlen = f.tell()
+                        if not fortran and dtype == np.float32 and hlen <= 128:
+                            self._npy[node] = (hlen, raw[start:start + hlen].tobytes(), shape)
+                    if fortran or dtype != np.float32:
+                        arr = np.load(z.open(info), allow_pickle=False)
+                        shape = arr.shape
+                    else:
+                        where = start + hlen
                 else:
-                    a = np.load(z.open(info), allow_pickle=False)
-                    members.append((node, a.shape, None, a))
-        missing = set(want) - {m[0] for m in members}
+                    arr = np.load(z.open(info), allow_pickle=False)
+                    shape = arr.shape
+                if tuple(shape) != expect:
+                    raise ShardError(f"{card_str(src)}.npz node {node}: shape {tuple(shape)}, want {expect}")
+                rows = int(np.prod(shape[:-2])) if len(shape) > 2 else 1
+                plan.setdefault(len(n.acts), []).append((node, rows, where, arr))
+                seen.add(node)
+        missing = set(want) - seen
         if missing:
-            from .shards import ShardError
-            from .cards import card_str
             raise ShardError(f"{card_str(src)}.npz: no strategy for node {min(missing)}")
-        draw = cupy.asarray(raw)
-        groups, at = {}, {}
-        by_a = {}
-        for node, shape, where, arr in members:
-            n = want[node]
-            expect = (52,) * (n.depth - 1) + (len(n.acts), H)
-            if tuple(shape) != expect:
-                from .shards import ShardError
-                from .cards import card_str
-                raise ShardError(f"{card_str(src)}.npz node {node}: shape {tuple(shape)}, want {expect}")
-            by_a.setdefault(len(n.acts), []).append((node, shape, where, arr))
-        for A, ms in by_a.items():
-            nrows = [int(np.prod(sh[:-2])) if len(sh) > 2 else 1 for _, sh, _, _ in ms]
-            buf = cupy.empty((sum(nrows), A, H), np.float64)
-            row = 0
-            for (node, shape, where, arr), nr in zip(ms, nrows):
-                if where is None:
-                    buf[row:row + nr] = cupy.asarray(np.asarray(arr, np.float64).reshape(nr, A, H))
-                else:
-                    off, dt = where
-                    nb = nr * A * H * np.dtype(dt).itemsize
-                    tmp = cupy.empty(nr * A * H, dt)
-                    tmp.view(np.uint8)[:] = draw[off:off + nb]
-                    buf[row:row + nr] = tmp.reshape(nr, A, H)
-                at[node] = (A, row)
-                row += nr
-            if not bool(cupy.isfinite(buf).all()):
-                from .shards import ShardError
-                raise ShardError(f"strategy file for card {src}: not a finite probability")
-            if bool((buf < -1e-12).any()):
-                from .shards import ShardError
-                raise ShardError(f"strategy file for card {src}: not a finite probability")
-            x = cupy.maximum(buf, 0.0)
+        draw = cupy.empty(size, np.uint8)
+        draw.set(raw, stream=cupy.cuda.get_current_stream())
+        cupy.cuda.get_current_stream().synchronize()           # before the page-locked buffer is read again
+        return draw, plan
+
+    def _load(self, card):
+        t0 = _clock()
+        self._load1(card)
+        self.timing["load"] = self.timing.get("load", 0.0) + _clock() - t0
+
+    def _load1(self, card):
+        src, cm, hm = self.sh.source(card)
+        self.card, self.cm, self.hm = card, cm, hm
+        if self.groups.get("src") == src:
+            return
+        if self._next is not None and self._next[0] == src:
+            self._next[1].join()
+            box = self._next[2]
+            self._next = None
+            if "err" in box:
+                raise box["err"]
+            groups, at, dev = box["out"]
+        else:
+            if self._next is not None:
+                self._next[1].join()                  # its read is kept; the page-locked buffer is free again
+            groups, at, dev = self._device(src, *self._host(src))
+        self.g.sum_dev = max(self.g.sum_dev, dev)
+        groups["src"] = src
+        self.groups, self.at = groups, at
+
+    def _device(self, src, draw, plan):
+        """the members copied out of the file's bytes, checked like shards.Shards.block and normalized like
+        walk.strategy_rows: {A: [rows, A, H] float64}, {node: (A, first row)}, the largest row-sum deviation"""
+        import cupy
+        from .cards import card_str
+        from .shards import ShardError
+        H = self.g.H
+        groups, at, dev = {}, {}, 0.0
+        for A, ms in plan.items():
+            starts = np.cumsum([0] + [r for _, r, _, _ in ms])
+            buf = cupy.empty((int(starts[-1]), A, H), np.float32)
+            seg = np.array([(w, row * A * H, r * A * H) for (node, r, w, arr), row in zip(ms, starts[:-1]) if w is not None],
+                           np.int64).reshape(-1, 3)
+            if len(seg):
+                _copy_floats(draw, buf, seg)        # every stored float32 member out of the file's bytes, one kernel
+            x = buf.astype(np.float64)
+            for (node, r, w, arr), row in zip(ms, starts[:-1]):
+                if w is None:
+                    x[row:row + r] = cupy.asarray(np.asarray(arr, np.float64).reshape(r, A, H))
+                at[node] = (A, int(row))
+            if not bool(cupy.isfinite(x).all()) or bool((x < -1e-12).any()):
+                raise ShardError(f"{card_str(src)}.npz: not a finite probability")
+            x = cupy.maximum(x, 0.0)
             tot = x.sum(1, keepdims=True)
             pos = tot > 0
             if bool(pos.any()):
-                self.g.sum_dev = max(self.g.sum_dev, float(cupy.abs(tot - 1.0)[pos].max()))
+                dev = max(dev, float(cupy.abs(tot - 1.0)[pos].max()))
             groups[A] = cupy.where(pos, x / cupy.where(pos, tot, 1.0), 1.0 / A)
-        del draw
-        groups["src"] = src
-        self.groups, self.at = groups, at
+        return groups, at, dev
 
     def invariant(self, card, stab):
         """whether card's strategies (its file, as read) are unchanged entry by entry by each (card map, hand map)
@@ -595,6 +644,22 @@ class ShardCache:
                 g = g[..., cupy.asarray(self.hm)]
             out[cupy.asarray(js), :, :A] = g
         return out
+
+
+_COPY = {}
+
+
+def _copy_floats(raw, buf, seg):
+    """buf (float32) gets, for each (byte offset in raw, first float in buf, count), that many floats out of raw's
+    bytes: one thread block per segment, copied byte by byte (offsets in a zip needn't be aligned)"""
+    import cupy
+    if "k" not in _COPY:
+        _COPY["k"] = cupy.RawKernel(r'''
+extern "C" __global__ void copy_floats(const unsigned char *raw, unsigned char *buf, const long long *seg) {
+  const long long src = seg[3 * blockIdx.x], dst = seg[3 * blockIdx.x + 1] * 4, nb = seg[3 * blockIdx.x + 2] * 4;
+  for (long long b = threadIdx.x; b < nb; b += blockDim.x) buf[dst + b] = raw[src + b];
+}''', "copy_floats")
+    _COPY["k"]((len(seg),), (256,), (raw, buf, cupy.asarray(seg.reshape(-1))))
 
 
 def _flat(cards):
