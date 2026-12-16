@@ -20,7 +20,7 @@ def measure(game, best_response=False, jobs=1, progress=False):
     g = game
     # an exported best response covers every runout, not one per suit class
     from . import walk4
-    if g.k == 4 and not best_response and walk4.wanted():
+    if g.k == 4 and not best_response and g.icm is None and walk4.wanted():
         w = walk4.Walk4(g, g.symmetry)
     else:
         w = Walk(g, Symmetry.trivial(g.H) if best_response else g.symmetry, keep_best=best_response)
