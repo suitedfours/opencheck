@@ -105,6 +105,9 @@ class Side:
         on each half (-1 if none) and how many hold it. With a key (the board), kept for the next call."""
         if key is not None:
             memo = self.__dict__.setdefault("_best", {})
+            if memo.get("board", key) != key:          # one board at a time (callers go board by board)
+                memo.clear()
+            memo["board"] = key
             k = (key, tuple(q for q in who if q in self.players and q != skip))
             if k not in memo:
                 memo[k] = self.best(s, who, skip)
@@ -177,7 +180,7 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     # the no-shared-card products by inclusion-exclusion on the shared cards: sum over b avoiding a of PB(b) is
     # sum over card sets S in a of (-1)^|S| times the PB weight of halves b that hold all of S
     YA1, YB1 = UA.T @ (UB @ PB), UB.T @ (UA @ PA)
-    for (r, p, who), cols in jobs.items():
+    for (r, p, who), cols in sorted(jobs.items(), key=lambda kv: kv[0][0]):
         own, other = (sa, sb) if p in sa.players else (sb, sa)
         if PREFIX and not (other.best(s[r], who, key=r)[0] < 0).all():
             continue                                    # a pot with players on both sides: _pots does it
@@ -365,13 +368,13 @@ def _pots(xp, sa, sb, s, R, jobs, out):
     H = out.shape[2]
     ia, ib, nS = common_index(xp, sa, sb)
     groups = {}
-    for (r, p, who), cols in jobs.items():
+    for (r, p, who), cols in sorted(jobs.items(), key=lambda kv: kv[0][0]):
         own, other = (sa, sb) if p in sa.players else (sb, sa)
         m_oth, c_oth = other.best(s[r], who, key=r)
         if (m_oth < 0).all():
             continue                                    # done in _columns: no pot player on the other side
         groups.setdefault((r, who, own is sa), []).append((p, cols))
-    for (r, who, a_own), ps in groups.items():
+    for (r, who, a_own), ps in sorted(groups.items(), key=lambda kv: kv[0][0]):
         own, other = (sa, sb) if a_own else (sb, sa)
         cidx = (ia, ib, nS) if a_own else (ib, ia, nS)
         m_oth, c_oth = other.best(s[r], who, key=r)
@@ -393,7 +396,7 @@ def _pots(xp, sa, sb, s, R, jobs, out):
             Rd = dev(R[ci])
             Po = other.product(xp, Rd)
             for p, rows, L, t_own in prep:
-                Y = _prefix(xp, cidx, other.n, s[r], rows, L, t_own, m_oth, c_oth, Po, np.arange(len(ci)), cache,
+                Y = _prefix(xp, cidx, other.n, s[r], rows, L, t_own, m_oth, c_oth, Po, dev(np.arange(len(ci))), cache,
                             clock)
                 Y *= own.product(xp, Rd, skip=p)[dev(rows)] * dev(amt[None, lo:lo + step])
                 E = _csr(xp, dev(own.X[rows, own.at(p)]), dev(np.arange(len(rows))), H, len(rows))
@@ -449,6 +452,7 @@ def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, c
         # blocks: P, then P where c_b = 2, 3 (c_b = 1 is the rest); block 0 becomes Cum
         V = E @ xp.concatenate([Pc] + [Pc * (cw == cc)[:, None] for cc in range(2, nb + 1)], 1)    # [nS G, nb c]
         del Pc
+        V = xp.ascontiguousarray(V)                        # the sparse product may come back column-major
         Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nb * c)[:, :, :c], axis=1).reshape(nS * G, c))
         if xp is np:
             Yc = Y[:, lo:hi]
