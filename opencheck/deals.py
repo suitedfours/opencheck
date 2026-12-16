@@ -143,11 +143,15 @@ def board_values(hl, s, live, R, pays, hero):
             for r in range(N):
                 for p in who:
                     jobs.setdefault((r, p, tuple(who)), []).append((r * T + t, amount))
-    budget = COL_BYTES if xp is np else xp.cuda.Device().mem_info[0] // 2
+    if xp is np:
+        budget = COL_BYTES
+    else:               # free device memory, counting what CuPy's pool holds but isn't using
+        budget = int((xp.cuda.Device().mem_info[0] + xp.get_default_memory_pool().free_bytes()) * 0.6)
     nS = _subsets(xp, sa, sb)[0].shape[0]
-    per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4 + 16 * nS
-    if PREFIX:          # one pot's Y and its players' sums by own half
-        per_col += 8 * (max(sa.n, sb.n) + sa.n * len(A) + sb.n * len(B))
+    if PREFIX:          # PA, PB, YA1, YB1, a player's sums and the read-out (the pots are done by _pots)
+        per_col = 8 * (sa.n + sb.n) * 4 + 8 * (sa.n * len(A) + sb.n * len(B)) + 16 * max(sa.n, sb.n) + 16 * nS
+    else:
+        per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4 + 16 * nS
     C = N * T
     step = max(1, min(C, budget // max(1, per_col)))
     Rf = R.reshape(C, k, H)
@@ -156,6 +160,8 @@ def board_values(hl, s, live, R, pays, hero):
         sub = {key: [(c - lo, a) for c, a in v if lo <= c < cols.stop] for key, v in jobs.items()}
         sub = {key: v for key, v in sub.items() if v}
         out[cols] = _columns(xp, sa, sb, s, Rf[cols], c1[cols], sub, H, k)
+    if PREFIX:
+        _pots(xp, sa, sb, s, Rf, jobs, out)
     return np.where(hero, out.reshape(N, T, k, H), 0.0)
 
 
@@ -171,9 +177,10 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     # the no-shared-card products by inclusion-exclusion on the shared cards: sum over b avoiding a of PB(b) is
     # sum over card sets S in a of (-1)^|S| times the PB weight of halves b that hold all of S
     YA1, YB1 = UA.T @ (UB @ PB), UB.T @ (UA @ PA)
-    extra = {}                                  # p -> own halves x columns: the pot products of _prefix, times amounts
     for (r, p, who), cols in jobs.items():
         own, other = (sa, sb) if p in sa.players else (sb, sa)
+        if PREFIX and not (other.best(s[r], who, key=r)[0] < 0).all():
+            continue                                    # a pot with players on both sides: _pots does it
         L = s[r][own.X[:, own.at(p)]].astype(np.int64)
         m_own, c_own = own.best(s[r], who, skip=p, key=r)
         ok = (m_own <= L).astype(np.float64)
@@ -188,17 +195,7 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
         # p's share is 0 unless p beats the rest of its own group (ok) and every hand of the other group's players
         # in the pot (m <= L).
         rows = np.nonzero(ok)[0]
-        if PREFIX:
-            ia, ib, nS = common_index(xp, sa, sb)
-            Y = _prefix(xp, (ia, ib, nS) if own is sa else (ib, ia, nS), other.n, s[r], rows, L, t_own, m_oth,
-                        c_oth, (PB if own is sa else PA), idx, _last(sa, (id(other), r, who)), clock)
-            ex = extra.get(p)
-            if ex is None:
-                ex = extra[p] = xp.zeros((own.n, T))
-            part = ex[:, idx]
-            part[dev(rows)] += dev(amt[None, :]) * Y
-            ex[:, idx] = part
-            del Y, part
+        if PREFIX:                      # done by _pots, over every column at once
             j["done"] = True
             continue
         # Dense blocks: own halves with ok, by p's strength, and the other group's halves by m: each block of the
@@ -225,8 +222,6 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     for side, Y1, name in ((sa, YA1, "A"), (sb, YB1, "B")):
         for p in side.players:
             acc = Y1 * dev(c1[:, p][None, :])
-            if p in extra:
-                acc += extra.pop(p)
             for j in work[name]:
                 if j["p"] != p or j.get("done"):
                     continue
@@ -240,7 +235,10 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
                     sub[rows] += amt * Y
                     acc[:, j["idx"]] = sub
             acc *= side.product(xp, Rd, skip=p)
-            E = _csr(xp, dev(side.X[:, side.at(p)]), dev(np.arange(side.n)), H, side.n)
+            rd = side.__dict__.setdefault("_readout", {})
+            if (p, xp) not in rd:
+                rd[(p, xp)] = _csr(xp, dev(side.X[:, side.at(p)]), dev(np.arange(side.n)), H, side.n)
+            E = rd[(p, xp)]
             out[:, p, :] = _host(E @ acc).T
     clock("read out")
     return out
@@ -358,6 +356,53 @@ def submasks(xp, side):
     return sub, sign
 
 
+def _pots(xp, sa, sb, s, R, jobs, out):
+    """the pots with players on both sides, added to out [C, k, H]: per (board, pot, side), the other side's cells
+    are built once and every column of the pot goes through them in chunks; a player's values for a chunk are read
+    out at once, so nothing per column outlives its chunk"""
+    clock = Clock(xp)
+    dev = (lambda a: xp.asarray(a)) if xp is not np else (lambda a: a)
+    H = out.shape[2]
+    ia, ib, nS = common_index(xp, sa, sb)
+    groups = {}
+    for (r, p, who), cols in jobs.items():
+        own, other = (sa, sb) if p in sa.players else (sb, sa)
+        m_oth, c_oth = other.best(s[r], who, key=r)
+        if (m_oth < 0).all():
+            continue                                    # done in _columns: no pot player on the other side
+        groups.setdefault((r, who, own is sa), []).append((p, cols))
+    for (r, who, a_own), ps in groups.items():
+        own, other = (sa, sb) if a_own else (sb, sa)
+        cidx = (ia, ib, nS) if a_own else (ib, ia, nS)
+        m_oth, c_oth = other.best(s[r], who, key=r)
+        cache = {}
+        idx = np.array([c for c, _ in ps[0][1]])
+        amt = np.array([a for _, a in ps[0][1]])
+        prep = []
+        for p, cols in ps:
+            L = s[r][own.X[:, own.at(p)]].astype(np.int64)
+            m_own, c_own = own.best(s[r], who, skip=p, key=r)
+            rows = np.nonzero(m_own <= L)[0]
+            prep.append((p, rows, L, np.where(m_own == L, c_own, 0.0)))
+        free = COL_BYTES if xp is np else int((xp.cuda.Device().mem_info[0] +
+                                                xp.get_default_memory_pool().free_bytes()) * 0.5)
+        per_col = 8 * (2 * other.n + 4 * own.n)
+        step = max(1, min(len(idx), free // per_col))
+        for lo in range(0, len(idx), step):
+            ci = idx[lo:lo + step]
+            Rd = dev(R[ci])
+            Po = other.product(xp, Rd)
+            for p, rows, L, t_own in prep:
+                Y = _prefix(xp, cidx, other.n, s[r], rows, L, t_own, m_oth, c_oth, Po, np.arange(len(ci)), cache,
+                            clock)
+                Y *= own.product(xp, Rd, skip=p)[dev(rows)] * dev(amt[None, lo:lo + step])
+                E = _csr(xp, dev(own.X[rows, own.at(p)]), dev(np.arange(len(rows))), H, len(rows))
+                out[ci, p, :] += _host(E @ Y).T
+                del Y, E
+            del Po, Rd
+        clock("pots")
+
+
 def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, clock):
     """Y [len(rows), len(idx)]: for own halves `rows`, sum over other halves b with no card in common and m_b <= L
     of P(b) / (1 + t + [m_b = L] c_b), at columns idx of P. [a and b share no card] = sum over card sets S held by
@@ -380,7 +425,9 @@ def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, c
             from cupyx.scipy.sparse import csr_matrix
             ok = ix >= 0
             ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(ok.sum(1))]).astype(np.int32)
-            cells = (ix.astype(np.int64) * G + slot[:, None])[ok].astype(np.int32)
+            cells = ix * np.int32(G)
+            cells += slot.astype(np.int32)[:, None]
+            cells = cells[ok]
             del ok
             cache["E"] = csr_matrix((xp.ones(len(cells)), cells, ptr), shape=(n_other, nS * G)).T
             del cells
@@ -393,16 +440,16 @@ def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, c
     J = io.shape[1]
     C = len(idx)
     Y = xp.zeros((len(rows), C))
-    cstep = max(1, min(C, COL_CHUNK // max(1, 4 * 8 * max(n_other, nS * G))))
+    nb = max(1, int(c_oth.max()))                       # tie counts in the other half: 1 to nb
+    cstep = max(1, min(C, COL_CHUNK // max(1, (nb + 1) * 8 * max(n_other, nS * G))))
     for lo in range(0, C, cstep):
         hi = min(C, lo + cstep)
         c = hi - lo
         Pc = P[:, idx[lo:hi]]
-        V = E @ xp.concatenate([Pc] + [Pc / (1.0 + tt + cw)[:, None] for tt in range(3)], 1)   # [nS G, 4 c]
+        # blocks: P, then P where c_b = 2, 3 (c_b = 1 is the rest); block 0 becomes Cum
+        V = E @ xp.concatenate([Pc] + [Pc * (cw == cc)[:, None] for cc in range(2, nb + 1)], 1)    # [nS G, nb c]
         del Pc
-        V = V.reshape(nS, G, 4 * c)
-        V[:, :, :c] = xp.cumsum(V[:, :, :c], axis=1)                                          # Cum
-        V = xp.ascontiguousarray(V.reshape(nS * G, 4 * c))
+        Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nb * c)[:, :, :c], axis=1).reshape(nS * G, c))
         if xp is np:
             Yc = Y[:, lo:hi]
             sign = np.where(np.array([bin(x).count("1") for x in range(J)]) % 2, -1.0, 1.0)
@@ -410,15 +457,22 @@ def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, c
                 k = io[rows, j].astype(np.int64)
                 a = k >= 0
                 base = k[a] * G + La[a]
-                Yc[a] += (sign[j] / (1.0 + t[a]))[:, None] * V[base, :c]
-                Yc[a] += sign[j] * V[(base + 1)[:, None], (1 + t[a])[:, None] * c + np.arange(c)[None]]
+                ta = t[a][:, None]
+                lt, eq = Cum[base], V[base + 1]
+                y = lt / (1.0 + ta)
+                rest = eq[:, :c].copy()                            # all of level La
+                for cc in range(2, nb + 1):
+                    v = eq[:, (cc - 1) * c:cc * c]
+                    y += v / (1.0 + ta + cc)
+                    rest = rest - v
+                Yc[a] += sign[j] * (y + rest / (2.0 + ta))
         else:
             Yc = xp.empty((len(rows), c))
             n = len(rows)
-            _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rws, La, t, V, Yc, np.int64(n), np.int32(J),
-                                                                     np.int32(c), np.int64(G)))
+            _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rws, La, t, Cum, V, Yc, np.int64(n), np.int32(J),
+                                                                     np.int32(c), np.int64(G), np.int32(nb)))
             Y[:, lo:hi] = Yc
-        del V, Yc
+        del V, Cum, Yc
     clock("prefix: products")
     return Y
 
@@ -481,19 +535,27 @@ def _gpu_kernels():
         # Y[a, c] = sum over subsets j of a (in order) of (-1)^|j| (Cum[lt] / (1 + t_a) + Q_(t_a)[eq])
         _K["gather"] = cupy.RawKernel(r"""
 extern "C" __global__ void oc_gather(const int* io, const long long* rows, const long long* La, const long long* t,
-                                     const double* V, double* Y, long long n, int J, int C, long long G) {
+                                     const double* Cum, const double* V, double* Y, long long n, int J, int C,
+                                     long long G, int nb) {
     long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i >= n * C) return;
     long long a = i / C;
     int c = (int)(i % C);
-    long long ta = t[a], r = rows[a], l = La[a];
-    double inv = 1.0 / (1.0 + (double)ta), y = 0.0;
+    long long r = rows[a], l = La[a];
+    double ta = (double)t[a], y = 0.0;
     for (int j = 0; j < J; j++) {
         int k = io[r * J + j];
         if (k < 0) continue;
-        double sg = (__popc(j) & 1) ? -1.0 : 1.0;
         long long cell = (long long)k * G + l;
-        y += sg * (inv * V[cell * 4 * C + c] + V[(cell + 1) * 4 * C + (1 + ta) * C + c]);
+        const double* eq = V + (cell + 1) * nb * C + c;
+        double v = Cum[cell * C + c] / (1.0 + ta), rest = eq[0];
+        for (int b = 1; b < nb; b++) {
+            double w = eq[(long long)b * C];
+            v += w / (2.0 + ta + b);
+            rest -= w;
+        }
+        v += rest / (2.0 + ta);
+        y += (__popc(j) & 1) ? -v : v;
     }
     Y[i] = y;
 }""", "oc_gather")
