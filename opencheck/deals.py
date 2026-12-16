@@ -100,6 +100,40 @@ class Side:
                 out *= R[:, q, :].T[X[:, i]]
         return out
 
+    def dev_X(self, xp):
+        if not hasattr(self, "_X") or self._X[0] is not xp:
+            self._X = (xp, xp.asarray(self.X))
+        return self._X[1]
+
+    def dbest(self, xp, s, who, skip, key):
+        """best() on xp with s on xp: kept per board like best()"""
+        memo = self.__dict__.setdefault("_dbest", {})
+        if memo.get("board", key) != key:
+            memo.clear()
+        memo["board"] = key
+        k = (xp, tuple(q for q in who if q in self.players and q != skip))
+        if k not in memo:
+            idx = [i for i, q in enumerate(self.players) if q in k[1]]
+            if not idx:
+                memo[k] = (xp.full(self.n, -1, np.int64), xp.zeros(self.n, np.int64))
+            else:
+                S = s[self.dev_X(xp)[:, idx]]
+                m = S.max(1)
+                memo[k] = (m, (S == m[:, None]).sum(1).astype(np.int64))
+        return memo[k]
+
+    def cells(self, xp, ix):
+        """this side's (half, subset) pairs whose subset both sides hold, in half order: subset index (int32), half
+        (int32) and ones, and the row pointer per half"""
+        got = getattr(self, "_cells", None)
+        if got is None or got[4] is not xp:
+            ok = ix >= 0
+            cnt = ok.sum(1)
+            ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(cnt)]).astype(np.int32)
+            vb = xp.nonzero(ok)[0].astype(np.int32)
+            self._cells = got = (ix[ok], vb, xp.ones(len(vb)), ptr, xp)
+        return got[0], got[1], got[2]
+
     def best(self, s, who, skip=None, key=None):
         """s [H] strengths on one board -> for the players of `who` in this group (but skip): the strongest strength
         on each half (-1 if none) and how many hold it. With a key (the board), kept for the next call."""
@@ -362,31 +396,37 @@ def submasks(xp, side):
 def _pots(xp, sa, sb, s, R, jobs, out):
     """the pots with players on both sides, added to out [C, k, H]: per (board, pot, side), the other side's cells
     are built once and every column of the pot goes through them in chunks; a player's values for a chunk are read
-    out at once, so nothing per column outlives its chunk"""
+    out at once, so nothing per column outlives its chunk. Everything per half stays on xp."""
     clock = Clock(xp)
     dev = (lambda a: xp.asarray(a)) if xp is not np else (lambda a: a)
     H = out.shape[2]
     ia, ib, nS = common_index(xp, sa, sb)
     groups = {}
-    for (r, p, who), cols in sorted(jobs.items(), key=lambda kv: kv[0][0]):
-        own, other = (sa, sb) if p in sa.players else (sb, sa)
-        m_oth, c_oth = other.best(s[r], who, key=r)
-        if (m_oth < 0).all():
-            continue                                    # done in _columns: no pot player on the other side
-        groups.setdefault((r, who, own is sa), []).append((p, cols))
+    for (r, p, who), cols in jobs.items():
+        groups.setdefault((r, who, p in sa.players), []).append((p, cols))
+    board = None
     for (r, who, a_own), ps in sorted(groups.items(), key=lambda kv: kv[0][0]):
         own, other = (sa, sb) if a_own else (sb, sa)
-        cidx = (ia, ib, nS) if a_own else (ib, ia, nS)
-        m_oth, c_oth = other.best(s[r], who, key=r)
+        if r != board:
+            board, sd = r, dev(s[r].astype(np.int64))
+            ud = xp.unique(sd)
+            G = len(ud) + 1                                 # level slots: 0 for no pot player, rank + 1
+        m_oth, c_oth = other.dbest(xp, sd, who, None, r)
+        if not bool((m_oth >= 0).any()):
+            continue                                        # done in _columns: no pot player on the other side
+        slot = xp.where(m_oth < 0, 0, xp.searchsorted(ud, m_oth) + 1).astype(np.int32)
         cache = {}
         idx = np.array([c for c, _ in ps[0][1]])
         amt = np.array([a for _, a in ps[0][1]])
         prep = []
         for p, cols in ps:
-            L = s[r][own.X[:, own.at(p)]].astype(np.int64)
-            m_own, c_own = own.best(s[r], who, skip=p, key=r)
-            rows = np.nonzero(m_own <= L)[0]
-            prep.append((p, rows, L, np.where(m_own == L, c_own, 0.0)))
+            X = own.dev_X(xp)
+            L = sd[X[:, own.at(p)]]
+            m_own, c_own = own.dbest(xp, sd, who, p, r)
+            rows = xp.nonzero(m_own <= L)[0]
+            La = xp.searchsorted(ud, L[rows]).astype(np.int64)
+            t = xp.where(m_own == L, c_own, 0).astype(np.int64)[rows]
+            prep.append((p, rows, La, t, X[rows, own.at(p)]))
         free = COL_BYTES if xp is np else int((xp.cuda.Device().mem_info[0] +
                                                 xp.get_default_memory_pool().free_bytes()) * 0.5)
         per_col = 8 * (2 * other.n + 4 * own.n)
@@ -395,65 +435,55 @@ def _pots(xp, sa, sb, s, R, jobs, out):
             ci = idx[lo:lo + step]
             Rd = dev(R[ci])
             Po = other.product(xp, Rd)
-            for p, rows, L, t_own in prep:
-                Y = _prefix(xp, cidx, other.n, s[r], rows, L, t_own, m_oth, c_oth, Po, dev(np.arange(len(ci))), cache,
-                            clock)
-                Y *= own.product(xp, Rd, skip=p)[dev(rows)] * dev(amt[None, lo:lo + step])
-                E = _csr(xp, dev(own.X[rows, own.at(p)]), dev(np.arange(len(rows))), H, len(rows))
+            for p, rows, La, t, hand in prep:
+                Y = _prefix(xp, (ia, ib, nS) if a_own else (ib, ia, nS), other, G, rows, La, t, slot, c_oth, Po,
+                            cache, clock)
+                Y *= own.product(xp, Rd, skip=p)[rows] * dev(amt[None, lo:lo + step])
+                E = _csr(xp, hand, xp.arange(len(rows)), H, len(rows))
                 out[ci, p, :] += _host(E @ Y).T
                 del Y, E
             del Po, Rd
         clock("pots")
 
 
-def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, clock):
-    """Y [len(rows), len(idx)]: for own halves `rows`, sum over other halves b with no card in common and m_b <= L
-    of P(b) / (1 + t + [m_b = L] c_b), at columns idx of P. [a and b share no card] = sum over card sets S held by
-    both of (-1)^|S|, so on a grid of (S, level) cells:
-      Y(a) = sum over S in a of (-1)^|S| (Cum(S, < L_a) / (1 + t_a) + Q_(t_a)(S, L_a))
-    Cum(S, < L) = sum of P(b) over b holding S with m_b < L (a prefix sum over S's levels), and Q_t(S, L) = sum of
-    P(b) / (1 + t + c_b) over b holding S with m_b = L. Levels are strength ranks; slot 0 holds the halves with no
-    player of the pot, slot l + 1 rank l. cidx: own and other halves' subset indices into the common card sets
-    (common_index). `cache` keeps the other side's cells for one (board, pot), shared by its players."""
-    dev = (lambda a: xp.asarray(a)) if xp is not np else (lambda a: a)
+def _prefix(xp, cidx, other, G, rows, La, t, slot, c_oth, P, cache, clock):
+    """Y [len(rows), C]: for own halves `rows`, sum over other halves b with no card in common and m_b <= L of
+    P(b) / (1 + t + [m_b = L] c_b). [a and b share no card] = sum over card sets S held by both of (-1)^|S|, so on
+    a grid of (S, level) cells:
+      Y(a) = sum over S in a of (-1)^|S| (Cum(S, < L_a) / (1 + t_a) + sum over c of Q_c(S, L_a) / (1 + t_a + c))
+    Cum(S, < L) = sum of P(b) over b holding S with m_b < L (a prefix sum over S's G level slots), and Q_c(S, L) =
+    sum of P(b) over b holding S with m_b = L and c_b = c. La: own ranks (Cum at slot La, Q at La + 1), t: own ties,
+    slot: the other halves' slots, c_oth their tie counts. cidx: own and other halves' subset indices into the
+    common card sets (common_index). `cache` keeps the other side's cells for one (board, pot)."""
     io, ix, nS = cidx
-    u = np.unique(s)
-    G = len(u) + 1                                      # level slots per card set
     if "E" not in cache:
-        slot = dev(np.where(m_oth < 0, 0, np.searchsorted(u, np.maximum(m_oth, 0)) + 1).astype(np.int64))
+        cells, vb, ones = other.cells(xp, ix)
+        cells = cells * np.int32(G) + slot[vb]
         if xp is np:
-            b, jj = np.nonzero(ix >= 0)
-            cache["E"] = _Sparse(ix[b, jj].astype(np.int64) * G + slot[b], b, np.ones(len(b)), (nS * G, n_other))
+            cache["E"] = _Sparse(cells.astype(np.int64), vb, ones, (nS * G, other.n))
         else:                       # the transpose as CSR, rows (halves) in order: no sort
             from cupyx.scipy.sparse import csr_matrix
-            ok = ix >= 0
-            ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(ok.sum(1))]).astype(np.int32)
-            cells = ix * np.int32(G)
-            cells += slot.astype(np.int32)[:, None]
-            cells = cells[ok]
-            del ok
-            cache["E"] = csr_matrix((xp.ones(len(cells)), cells, ptr), shape=(n_other, nS * G)).T
-            del cells
-        cache["cw"] = dev(c_oth.astype(np.float64))
+            cache["E"] = csr_matrix((ones, cells, other._cells[3]), shape=(other.n, nS * G)).T
+        del cells
+        nb = max(1, int(c_oth.max()))                   # tie counts in the other half: 1 to nb
+        cw = c_oth.astype(np.float64)
+        cache["blocks"] = [None] if nb == 1 else [None] + [cw == cc for cc in range(1, nb + 1)]
         clock("prefix: cells")
-    E, cw = cache["E"], cache["cw"]
-    La = dev(np.searchsorted(u, L[rows]).astype(np.int64))           # rank: Cum at slot La, Q at slot La + 1
-    t = dev(t_own[rows].astype(np.int64))
-    rws = dev(rows.astype(np.int64))
+    E, blocks = cache["E"], cache["blocks"]
+    nblk = len(blocks)
     J = io.shape[1]
-    C = len(idx)
+    C = P.shape[1]
     Y = xp.zeros((len(rows), C))
-    nb = max(1, int(c_oth.max()))                       # tie counts in the other half: 1 to nb
-    cstep = max(1, min(C, COL_CHUNK // max(1, (nb + 1) * 8 * max(n_other, nS * G))))
+    cstep = max(1, min(C, COL_CHUNK // max(1, (nblk + 1) * 8 * max(other.n, nS * G))))
     for lo in range(0, C, cstep):
         hi = min(C, lo + cstep)
         c = hi - lo
-        Pc = P[:, idx[lo:hi]]
-        # blocks: P, then P where c_b = 2, 3 (c_b = 1 is the rest); block 0 becomes Cum
-        V = E @ xp.concatenate([Pc] + [Pc * (cw == cc)[:, None] for cc in range(2, nb + 1)], 1)    # [nS G, nb c]
+        Pc = P[:, lo:hi]
+        # blocks: P (becomes Cum), then P where c_b = 1, 2, .. when more than one can tie
+        V = E @ xp.concatenate([Pc if b is None else Pc * b[:, None] for b in blocks], 1)       # [nS G, nblk c]
         del Pc
         V = xp.ascontiguousarray(V)                        # the sparse product may come back column-major
-        Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nb * c)[:, :, :c], axis=1).reshape(nS * G, c))
+        Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nblk * c)[:, :, :c], axis=1).reshape(nS * G, c))
         if xp is np:
             Yc = Y[:, lo:hi]
             sign = np.where(np.array([bin(x).count("1") for x in range(J)]) % 2, -1.0, 1.0)
@@ -461,20 +491,20 @@ def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, c
                 k = io[rows, j].astype(np.int64)
                 a = k >= 0
                 base = k[a] * G + La[a]
-                ta = t[a][:, None]
-                lt, eq = Cum[base], V[base + 1]
-                y = lt / (1.0 + ta)
-                rest = eq[:, :c].copy()                            # all of level La
-                for cc in range(2, nb + 1):
-                    v = eq[:, (cc - 1) * c:cc * c]
-                    y += v / (1.0 + ta + cc)
-                    rest = rest - v
-                Yc[a] += sign[j] * (y + rest / (2.0 + ta))
+                ta = t[a][:, None].astype(np.float64)
+                eq = V[base + 1]
+                y = Cum[base] / (1.0 + ta)
+                if nblk == 1:
+                    y += eq[:, :c] / (2.0 + ta)
+                for b in range(1, nblk):
+                    y += eq[:, b * c:(b + 1) * c] / (1.0 + ta + b)
+                Yc[a] += sign[j] * y
         else:
             Yc = xp.empty((len(rows), c))
             n = len(rows)
-            _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rws, La, t, Cum, V, Yc, np.int64(n), np.int32(J),
-                                                                     np.int32(c), np.int64(G), np.int32(nb)))
+            _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rows.astype(np.int64), La, t, Cum, V, Yc,
+                                                                     np.int64(n), np.int32(J), np.int32(c),
+                                                                     np.int64(G), np.int32(nblk)))
             Y[:, lo:hi] = Yc
         del V, Cum, Yc
     clock("prefix: products")
@@ -540,7 +570,7 @@ def _gpu_kernels():
         _K["gather"] = cupy.RawKernel(r"""
 extern "C" __global__ void oc_gather(const int* io, const long long* rows, const long long* La, const long long* t,
                                      const double* Cum, const double* V, double* Y, long long n, int J, int C,
-                                     long long G, int nb) {
+                                     long long G, int nblk) {
     long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i >= n * C) return;
     long long a = i / C;
@@ -551,14 +581,10 @@ extern "C" __global__ void oc_gather(const int* io, const long long* rows, const
         int k = io[r * J + j];
         if (k < 0) continue;
         long long cell = (long long)k * G + l;
-        const double* eq = V + (cell + 1) * nb * C + c;
-        double v = Cum[cell * C + c] / (1.0 + ta), rest = eq[0];
-        for (int b = 1; b < nb; b++) {
-            double w = eq[(long long)b * C];
-            v += w / (2.0 + ta + b);
-            rest -= w;
-        }
-        v += rest / (2.0 + ta);
+        const double* eq = V + (cell + 1) * nblk * C + c;
+        double v = Cum[cell * C + c] / (1.0 + ta);
+        if (nblk == 1) v += eq[0] / (2.0 + ta);
+        for (int b = 1; b < nblk; b++) v += eq[(long long)b * C] / (1.0 + ta + b);
         y += (__popc(j) & 1) ? -v : v;
     }
     Y[i] = y;
