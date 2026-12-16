@@ -74,16 +74,18 @@ class Walk:
         return self._final[id(n)]
 
     def _street(self, n, ro, R):
-        """4 to 6 players: when no card is dealt under n, work out every terminal's values in one batch (the reach at
-        a terminal doesn't depend on values) and keep them for the walk"""
-        if self.g.k < 4 or self.g.icm is not None or (self.g.k > 4 and not _deals()) or n.kind != "dec" or \
-                not self.is_final(n):
+        """4 to 6 players: work out the values of every terminal on this street in one batch (the reach at a terminal
+        doesn't depend on values) and keep them for the walk. 4 players: only when no card is dealt under n."""
+        multi = self.g.k > 4 and _deals()
+        if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind != "dec" or not (multi or self.is_final(n)):
             return
         ends = []
 
         def reach(m, Rm):
             if m.kind == "end":
                 ends.append((m, Rm))
+                return
+            if m.kind == "deal":
                 return
             sig = strategy_rows(self.g.strat[m.id], ro.dealt)
             for a, c in enumerate(m.kids):
