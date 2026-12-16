@@ -91,6 +91,10 @@ How long it takes, single-threaded:
 | 6-player river, 68 to 82 hands, check or all-in | 6 to 7 min |
 | heads-up preflop push or fold, 550 hands | 83 s |
 
+With `--gpu` (needs CuPy), 5- and 6-player streets are worked out from every deal at once, as float64 matrix
+products. On one L40S, the 6-player river above takes 9 s, and the same river with a 2/3-pot bet too (2,917
+terminals) takes 25 s.
+
 When the ranges and the strategy don't change if you swap suits that the board doesn't tell apart, runouts that
 are the same up to those swaps are walked once. Monotone flops gain the most. The checker tests this entry by
 entry and only uses the swaps that hold exactly.
