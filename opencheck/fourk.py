@@ -21,6 +21,9 @@ _SRC = r'''
 #define MAXC 52
 #define CHUNK 64
 #define NT 256
+#ifndef LPH
+#define LPH 8            // lanes per hero read
+#endif
 // A, B and C are symmetric with zero diagonals: kept as their upper triangles
 #define SI(i, j) ((i) < (j) ? (i) * (2 * C - (i) - 1) / 2 + (j) - (i) - 1 : (j) * (2 * C - (j) - 1) / 2 + (i) - (j) - 1)
 #define S(M, i, j) ((i) == (j) ? 0.0 : (M)[SI(i, j)])
@@ -130,17 +133,19 @@ extern "C" __global__ void sweep4(
   }
   __syncthreads();
 
-  // ---- hero reads: one warp per hero hand, lane j holds cards j and j + 32 ----
+  // ---- hero reads: LPH lanes per hero hand (32 / LPH heroes per warp), each lane a share of the cards ----
+  const int G = 32 / LPH, grp = lane / LPH, gl = lane % LPH;
   auto read = [&](int lo, int hi, double coef) {
-    for (int i = lo + warp; i < hi; i += nwarp) {
-      int h = ord[i];
-      if (!hm[h]) continue;
+    for (int i0 = lo + warp * G; i0 < hi; i0 += nwarp * G) {
+      const int i = i0 + grp;
+      const int h = ord[i < hi ? i : lo];
+      const bool ok = i < hi && hm[h];
       int e1 = pq[2 * h], e2 = pq[2 * h + 1];
       double Auv = S(A, e1, e2), Buv = S(B, e1, e2), Cuv = S(Cm, e1, e2);
       double rc1 = v->rc[e1], rc2 = v->rc[e2], rb1 = v->rb[e1], rb2 = v->rb[e2];
       double sa = 0, sb = 0, sc = 0, sab = 0, sac = 0, sbc = 0, sabc = 0, dab = 0, dac = 0, dbc = 0, d3 = 0;
       double dA = 0, dB = 0, dC = 0, q1 = 0, xbc = 0, xac = 0, xab = 0;
-      for (int j = lane; j < C; j += 32) {
+      for (int j = gl; j < C; j += LPH) {
         double a1 = S(A, j, e1), a2 = S(A, j, e2), b1 = S(B, j, e1), b2 = S(B, j, e2);
         double c1 = S(Cm, j, e1), c2 = S(Cm, j, e2);
         xbc += b1 * c2 + b2 * c1; xac += a1 * c2 + a2 * c1; xab += a1 * b2 + a2 * b1;
@@ -156,11 +161,18 @@ extern "C" __global__ void sweep4(
         dA += rb * arc; dB += ra * brc; dC += ra * crb;
         q1 += rab * rc + rac * rb + rbc * ra;
       }
-      sa = warp_sum(sa); sb = warp_sum(sb); sc = warp_sum(sc); sab = warp_sum(sab); sac = warp_sum(sac);
-      sbc = warp_sum(sbc); sabc = warp_sum(sabc); dab = warp_sum(dab); dac = warp_sum(dac); dbc = warp_sum(dbc);
-      d3 = warp_sum(d3); dA = warp_sum(dA); dB = warp_sum(dB); dC = warp_sum(dC); q1 = warp_sum(q1);
-      xbc = warp_sum(xbc); xac = warp_sum(xac); xab = warp_sum(xab);
-      if (lane == 0) {
+      for (int o = LPH / 2; o > 0; o >>= 1) {
+        sa += __shfl_xor_sync(0xffffffffu, sa, o); sb += __shfl_xor_sync(0xffffffffu, sb, o);
+        sc += __shfl_xor_sync(0xffffffffu, sc, o); sab += __shfl_xor_sync(0xffffffffu, sab, o);
+        sac += __shfl_xor_sync(0xffffffffu, sac, o); sbc += __shfl_xor_sync(0xffffffffu, sbc, o);
+        sabc += __shfl_xor_sync(0xffffffffu, sabc, o); dab += __shfl_xor_sync(0xffffffffu, dab, o);
+        dac += __shfl_xor_sync(0xffffffffu, dac, o); dbc += __shfl_xor_sync(0xffffffffu, dbc, o);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, o); dA += __shfl_xor_sync(0xffffffffu, dA, o);
+        dB += __shfl_xor_sync(0xffffffffu, dB, o); dC += __shfl_xor_sync(0xffffffffu, dC, o);
+        q1 += __shfl_xor_sync(0xffffffffu, q1, o); xbc += __shfl_xor_sync(0xffffffffu, xbc, o);
+        xac += __shfl_xor_sync(0xffffffffu, xac, o); xab += __shfl_xor_sync(0xffffffffu, xab, o);
+      }
+      if (gl == 0 && ok) {
         double Ta = sa / 2, Tb = sb / 2, Tc = sc / 2, Tab = sab / 2, Tac = sac / 2, Tbc = sbc / 2, Tabc = sabc / 2;
         double trih = tri[0] - (v->t[e1] + v->t[e2]) + Auv * xbc + Buv * xac + Cuv * xab;
         double F = Ta * Tb * Tc - (Tc * (dab - Tab) + Tb * (dac - Tac) + Ta * (dbc - Tbc)) + 2 * d3 + dA + dB + dC
@@ -302,6 +314,28 @@ extern "C" __global__ void sweep4(
 '''
 
 _K = {}
+TIMES = []          # with OPENCHECK_TIMING: (nt, blocks, start event, end event) per launch
+
+
+def _event():
+    import os
+    if not os.environ.get("OPENCHECK_TIMING"):
+        return None
+    import cupy
+    e = cupy.cuda.Event()
+    e.record()
+    return e
+
+
+def report():
+    """seconds and blocks by number of thresholded opponents (OPENCHECK_TIMING)"""
+    import cupy
+    out = {}
+    for nt, nb, a, b in TIMES:
+        b.synchronize()
+        t, c = out.get(nt, (0.0, 0))
+        out[nt] = (t + cupy.cuda.get_elapsed_time(a, b) / 1000, c + nb)
+    return out
 
 
 def _smem(C):
@@ -311,7 +345,9 @@ def _smem(C):
 def _kernel(C):
     import cupy
     if "k" not in _K:
-        k = cupy.RawModule(code=_SRC, options=("-std=c++17",)).get_function("sweep4")
+        import os
+        lph = os.environ.get("OPENCHECK_LPH", "8")
+        k = cupy.RawModule(code=_SRC, options=("-std=c++17", f"-DLPH={lph}")).get_function("sweep4")
         k.max_dynamic_shared_size_bytes = _smem(52)         # enough for any board
         _K["k"] = k
     return _K["k"], _smem(C)
@@ -398,13 +434,21 @@ def launch(ro, R, out, probs, hero_r0, players_out):
     ooff = (node * N + rr) * 4 * H + P[:, 1][:, None] * H if players_out else (node * N + rr) * H
     poff = np.stack([roff, ooff], 2).astype(np.int64)
     k, smem = _kernel(rw.C)
-    total = n * N
-    k((total,), (256,), (np.int32(total), np.int32(H), np.int32(rw.C), np.int32(rw.L1),
-                         cupy.asarray(pi.reshape(-1)), cupy.asarray(poff.reshape(-1)), cupy.asarray(np.repeat(lam, N)),
-                         R, out, rw.hpq, rw.order, rw.bounds, rw.nlev,
-                         cupy.asarray(np.ascontiguousarray(hero_r0, dtype=np.uint8)),
-                         np.float64(G2[0][1]), np.float64(G2[1][1])),
-      shared_mem=smem)
+    hero = cupy.asarray(np.ascontiguousarray(hero_r0, dtype=np.uint8))
+    lam = np.repeat(lam, N)
+    pi, poff = pi.reshape(n * N, 6), poff.reshape(n * N, 2)
+    for nt in range(4):                                  # one launch per kind of problem: blocks of similar length
+        sel = np.flatnonzero(pi[:, 5] == nt)
+        if not len(sel):
+            continue
+        t0 = _event()
+        k((len(sel),), (256,), (np.int32(len(sel)), np.int32(H), np.int32(rw.C), np.int32(rw.L1),
+                                cupy.asarray(pi[sel].reshape(-1)), cupy.asarray(poff[sel].reshape(-1)),
+                                cupy.asarray(lam[sel]), R, out, rw.hpq, rw.order, rw.bounds, rw.nlev, hero,
+                                np.float64(G2[0][1]), np.float64(G2[1][1])),
+          shared_mem=smem)
+        if t0 is not None:
+            TIMES.append((nt, len(sel), t0, _event()))
 
 
 def ends(ro, R, EV, ends, hero_r0):
