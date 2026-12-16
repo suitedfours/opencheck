@@ -589,17 +589,19 @@ extern "C" __global__ void oc_gather(const int* io, const long long* rows, const
     long long a = i / C;
     int c = (int)(i % C);
     long long r = rows[a], l = La[a];
-    double ta = (double)t[a], y = 0.0;
-    for (int j = 0; j < J; j++) {
+    double ta = (double)t[a], lt = 0.0, eq[4] = {0.0, 0.0, 0.0, 0.0};
+    for (int j = 0; j < J; j++) {               // sums over the subsets first, one division per tie count after
         int k = io[r * J + j];
         if (k < 0) continue;
+        double sg = (__popc(j) & 1) ? -1.0 : 1.0;
         long long cell = (long long)k * G + l;
-        const double* eq = V + (cell + 1) * nblk * C + c;
-        double v = Cum[cell * C + c] / (1.0 + ta);
-        if (nblk == 1) v += eq[0] / (2.0 + ta);
-        for (int b = 1; b < nblk; b++) v += eq[(long long)b * C] / (1.0 + ta + b);
-        y += (__popc(j) & 1) ? -v : v;
+        lt += sg * Cum[cell * C + c];
+        const double* q = V + (cell + 1) * nblk * C + c;
+        for (int b = 0; b < nblk; b++) eq[b] += sg * q[(long long)b * C];
     }
+    double y = lt / (1.0 + ta);
+    if (nblk == 1) y += eq[0] / (2.0 + ta);
+    for (int b = 1; b < nblk; b++) y += eq[b] / (1.0 + ta + b);
     Y[i] = y;
 }""", "oc_gather")
     return _K
