@@ -216,7 +216,7 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     YA1, YB1 = UA.T @ (UB @ PB), UB.T @ (UA @ PA)
     for (r, p, who), cols in sorted(jobs.items(), key=lambda kv: kv[0][0]):
         own, other = (sa, sb) if p in sa.players else (sb, sa)
-        if PREFIX and not (other.best(s[r], who, key=r)[0] < 0).all():
+        if PREFIX and bool((other.dbest(xp, dev(s[r].astype(np.int64)), who, None, r)[0] >= 0).any()):
             continue                                    # a pot with players on both sides: _pots does it
         L = s[r][own.X[:, own.at(p)]].astype(np.int64)
         m_own, c_own = own.best(s[r], who, skip=p, key=r)
@@ -439,12 +439,21 @@ def _pots(xp, sa, sb, s, R, jobs, out):
                          Po, cache, clock)
             for (p, rows, La, t, hand), Y in zip(prep, Ys):
                 Y *= own.product(xp, Rd, skip=p)[rows] * dev(amt[None, lo:lo + step])
-                E = _csr(xp, hand, xp.arange(len(rows)), H, len(rows))
-                out[ci, p, :] += _host(E @ Y).T
-                del E
+                out[ci, p, :] += _host(_by_hand(xp, hand, Y, H)).T
             del Ys, Y
             del Po, Rd
         clock("pots")
+
+
+def _by_hand(xp, hand, Y, H):
+    """sum the rows of Y [n, C] by hand index [n] -> [H, C]"""
+    res = xp.zeros((H, Y.shape[1]))
+    if xp is np:
+        np.add.at(res, hand, Y)
+    else:
+        import cupyx
+        cupyx.scatter_add(res, hand, Y)
+    return res
 
 
 def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
