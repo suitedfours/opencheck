@@ -98,7 +98,7 @@ def suit_group(board):
     return out
 
 
-def random_spot(rng, k, nboard, sym=False):
+def random_spot(rng, k, nboard, sym=False, wide=False):
     if sym:                    # a board in one or two suits, so some suit swaps fix it, and ranges closed under them
         suits = [0] if rng.random() < 0.5 else [0, 1]
         board = [int(x) for x in rng.choice([c for c in range(52) if c % 4 in suits], nboard, replace=False)]
@@ -106,8 +106,8 @@ def random_spot(rng, k, nboard, sym=False):
         board = [int(x) for x in rng.permutation(52)[:nboard]]
     group = suit_group(board) if sym else [np.arange(52)]
     deck = [int(x) for x in rng.permutation(52) if x not in board]
-    pool = deck[:2 * k + 3]                                    # a small pool: lots of card removal
-    ncombo = 2 if (k >= 5 or nboard == 3) else 3
+    pool = deck[:2 * k + (5 if wide else 3)]                   # a small pool: lots of card removal
+    ncombo = 3 if wide else 2 if (k >= 5 or nboard == 3) else 3
     ranges = []
     for _ in range(k):
         r = {}
@@ -166,7 +166,8 @@ def run(n=40, seed=11, players=None):
     worst, done, syms = 0.0, 0, 0
     for i in range(n):
         k, nboard = plan[i % len(plan)]
-        doc, arrays, cols = random_spot(rng, k, nboard, sym=nboard < 5 and i % 20 >= 10)
+        # --players: a wider pool and a third combo per range, so 5 and 6 players usually have a deal
+        doc, arrays, cols = random_spot(rng, k, nboard, sym=nboard < 5 and i % 20 >= 10, wide=bool(players))
         syms += len(Game(doc, arrays=arrays).symmetry) > 1
         results = []
         try:
