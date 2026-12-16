@@ -44,6 +44,13 @@ class Walk:
         """W [k, H]: for each player and hand, the weight of the other players' deals that go with it"""
         R, k = self.reach(), self.g.k
         out = np.zeros((k, self.g.H))
+        hero = self.hero[None] & self.root.live[:, None, :]
+        if k > 4 and _deals():
+            from . import deals
+            if deals.fits(self.root, R, hero):
+                pays = [Payout(np.eye(k, dtype=bool)[p], np.zeros(k), [((p,), 1.0)]) for p in range(k)]
+                vals = deals.street(self.root, [R] * k, pays, [hero] * k)
+                return np.stack([vals[p][0, p] for p in range(k)])
         for p in range(k):
             hero = np.zeros_like(R, dtype=bool)
             hero[:, p] = R[:, p] > 0
@@ -67,9 +74,10 @@ class Walk:
         return self._final[id(n)]
 
     def _street(self, n, ro, R):
-        """4 players: when no card is dealt under n, work out every terminal's values in one batch (the reach at a
-        terminal doesn't depend on values) and keep them for the walk"""
-        if self.g.k != 4 or self.g.icm is not None or n.kind != "dec" or not self.is_final(n):
+        """4 to 6 players: when no card is dealt under n, work out every terminal's values in one batch (the reach at
+        a terminal doesn't depend on values) and keep them for the walk"""
+        if self.g.k < 4 or self.g.icm is not None or (self.g.k > 4 and not _deals()) or n.kind != "dec" or \
+                not self.is_final(n):
             return
         ends = []
 
@@ -83,8 +91,15 @@ class Walk:
                 Ra[:, m.player] *= sig[:, a]
                 reach(c, Ra)
         reach(n, R)
-        from .four import values4
         hero = self.hero[None] & ro.live[:, None, :]
+        if self.g.k > 4:
+            from . import deals
+            if deals.fits(ro, R, hero):
+                vals = deals.street(ro, [x[1] for x in ends], [x[0].pay for x in ends], [hero] * len(ends))
+                for (m, _), v in zip(ends, vals):
+                    self.done[id(m)] = v
+            return
+        from .four import values4
         step = max(1, STREET_BUDGET // max(1, R.nbytes))
         for lo in range(0, len(ends), step):
             part = ends[lo:lo + step]
@@ -217,11 +232,18 @@ class Progress:
               file=self.out, flush=True)
 
 
+def _deals():
+    from . import four
+    return DEALS if DEALS is not None else four.xp is not np
+
+
 def _hms(s):
     s = int(round(s))
     return f"{s // 3600}h{s // 60 % 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
 
 
+DEALS = None                    # 5 and 6 players, a street's terminals from every deal at once (deals.py): None on
+                                # the GPU only (on a CPU the showdown sums are faster), True always, False never
 STREET_BUDGET = 2 ** 29         # bytes of terminal reaches a 4-player street keeps at once
 _WALK = None                    # (walk, first deals) set before the pool forks, so workers inherit it
 
