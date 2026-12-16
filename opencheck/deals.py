@@ -15,14 +15,18 @@ where PA_-p is the product of the other A players' reaches on a, PB the product 
 and K(a, b) is 0 when a and b share a card and the payoff otherwise. The inner sum over b is a matrix times a
 vector, and with every terminal of a street as one column it is a matrix times a matrix. K is built in blocks of
 halves of B from the halves' card masks and hand strengths; nothing is approximated and no deal is skipped, so
-the only error is float64 rounding in sums of nonnegative terms. Players in B are the same with the roles swapped.
+the only error is float64 rounding. Players in B are the same with the roles swapped.
 
-The kernels are: the deals with no shared card (D), for each player's chips in and any pot only they can win, and
-for each pot `who` with two or more players and each p in it, D times p's share. A pot whose other players are
-all in p's group needs no product of its own: p's share is then known from the half of p's group alone.
+Two kinds of products. The deals with no shared card (for each player's chips in and any pot only they can win)
+are summed by inclusion-exclusion over the card sets the two halves share, as two sparse products. For each pot
+with two or more players and each p in it, K is built in blocks from the halves' card masks and strengths, only
+on own halves where p beats the rest of its group, sorted by p's strength against the other side's halves sorted
+by their strongest hand in the pot, so each block only meets the own halves strong enough to win anything. A pot
+whose other players are all in p's group needs no product of its own: p's share is then known from the half of
+p's group alone.
 
 On a GPU (CuPy) this is the default for 5 and 6 players: the 6-way river w6-checked + a 2/3-pot bet (2,917
-terminals, 23,274 x 23,797 halves) takes about 20 s on an L40. On a CPU the showdown sums are faster, so it's off
+terminals, 23,274 x 23,797 halves) takes about 4 s on an A100. On a CPU the showdown sums are faster, so it's off
 there unless walk.DEALS is True."""
 import numpy as np
 
@@ -152,7 +156,6 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     clock = Clock(xp)
     Rd = dev(R)
     PA, PB = sa.product(xp, Rd), sb.product(xp, Rd)
-    MA, MB = dev(sa.M), dev(sb.M)
     # each job: its side, the kernel's per-half factors, the columns and their amounts
     work = {"A": [], "B": []}
     UA, UB = _subsets(xp, sa, sb)
@@ -168,30 +171,31 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
         idx = dev(np.array([t for t, _ in cols]))
         amt = np.array([a for _, a in cols])
         m_oth, c_oth = other.best(s[r], who)
-        local = bool((m_oth < 0).all())
-        work["A" if own is sa else "B"].append(dict(
-            p=p, idx=idx, amt=amt, local=local, L=dev(L[:, None]), ok=dev(ok[:, None]), t=dev(t_own[:, None]),
-            m=dev(m_oth[None, :]), c=dev(c_oth[None, :]), Y=None if local else xp.zeros((own.n, len(idx)))))
-    for side, name in ((sb, "A"), (sa, "B")):           # each job's columns of the other side's products, once
-        P = PB if name == "A" else PA
-        for j in work[name]:
-            if not j["local"]:
-                j["P"] = P[:, j["idx"]]
-    clock("setup")
-    bt = max(1, min(sb.n, BLOCK_BYTES // (8 * max(1, sa.n))))
-    for lo in range(0, sb.n, bt):
-        bl = slice(lo, min(sb.n, lo + bt))
-        if not any(not j["local"] for j in work["A"] + work["B"]):
-            break
-        D = _disjoint(xp, MA[:, None], MB[None, bl])
-        for j in work["A"]:
-            if not j["local"]:
-                K = _share(xp, D, j["L"], j["ok"], j["t"], j["m"][:, bl], j["c"][:, bl])
-                j["Y"] += K @ j["P"][bl]
-        for j in work["B"]:
-            if not j["local"]:
-                K = _share(xp, D.T, j["L"][bl], j["ok"][bl], j["t"][bl], j["m"], j["c"])
-                j["Y"][bl] = K @ j["P"]
+        j = dict(p=p, idx=idx, amt=amt, local=bool((m_oth < 0).all()), ok=dev(ok[:, None]), t=dev(t_own[:, None]))
+        work["A" if own is sa else "B"].append(j)
+        if j["local"]:
+            continue
+        # p's share is 0 unless p beats the rest of its own group (ok) and every hand of the other group's players
+        # in the pot (m <= L). Own halves with ok, by p's strength, and the other group's halves by m: each block
+        # of the other side then only meets a run of the strongest own halves.
+        rows = np.nonzero(ok)[0]
+        rows = rows[np.argsort(L[rows], kind="stable")]
+        order = np.argsort(m_oth, kind="stable")
+        P = (PB if own is sa else PA)[dev(order)][:, idx]
+        Y = xp.zeros((len(rows), len(cols)))
+        Mr, Lr, tr = dev(own.M[rows][:, None]), L[rows], dev(t_own[rows][:, None])
+        Lr_d = dev(Lr[:, None])
+        Mo, mo, co = dev(other.M[order][None, :]), m_oth[order], dev(c_oth[order][None, :])
+        mo_d = dev(mo[None, :])
+        bt = max(1, min(other.n, BLOCK_BYTES // (8 * max(1, len(rows)))))
+        for lo in range(0, other.n, bt):
+            hi = min(other.n, lo + bt)
+            first = int(np.searchsorted(Lr, mo[lo], "left"))       # own halves strong enough for this block
+            if first == len(rows):
+                break
+            K = _share(xp, Mr[first:], Mo[:, lo:hi], Lr_d[first:], tr[first:], mo_d[:, lo:hi], co[:, lo:hi])
+            Y[first:] += K @ P[lo:hi]
+        j["Y"] = (dev(rows), Y)
     clock("products")
     out = np.zeros((T, k, H))
     for side, Y1, name in ((sa, YA1, "A"), (sb, YB1, "B")):
@@ -205,7 +209,10 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
                     f = j["ok"] / (1.0 + j["t"])
                     acc[:, j["idx"]] += amt * f * Y1[:, j["idx"]]
                 else:
-                    acc[:, j["idx"]] += amt * j["Y"]
+                    rows, Y = j["Y"]
+                    sub = acc[:, j["idx"]]
+                    sub[rows] += amt * Y
+                    acc[:, j["idx"]] = sub
             acc *= side.product(xp, Rd, skip=p)
             E = np.zeros((H, side.n))
             E[side.X[:, side.at(p)], np.arange(side.n)] = 1.0
@@ -286,17 +293,12 @@ class _Sparse:
         return out
 
 
-def _disjoint(xp, ma, mb):
+def _share(xp, ma, mb, L, t, m, c):
+    """own halves (masks ma, p's strength L, ties t in p's group) x other halves (masks mb, strongest m in the pot,
+    c of them): p's share of the deal, 0 when the halves share a card or m > L"""
     if xp is np:
-        return ((ma & mb) == 0).astype(np.float64)
-    return _gpu_kernels()["disjoint"](ma, mb)
-
-
-def _share(xp, D, L, ok, t, m, c):
-    """D times p's share: ok and no stronger hand of the other group (m <= L), split with every tied hand"""
-    if xp is np:
-        return D * np.where(m <= L, ok / (1.0 + t + np.where(m == L, c, 0.0)), 0.0)
-    return _gpu_kernels()["share"](D, L, ok, t, m, c)
+        return np.where(((ma & mb) == 0) & (m <= L), 1.0 / (1.0 + t + np.where(m == L, c, 0.0)), 0.0)
+    return _gpu_kernels()["share"](ma, mb, L, t, m, c)
 
 
 _K = {}
@@ -305,11 +307,9 @@ _K = {}
 def _gpu_kernels():
     if not _K:
         import cupy
-        _K["disjoint"] = cupy.ElementwiseKernel(
-            "uint64 ma, uint64 mb", "float64 d", "d = (ma & mb) == 0 ? 1.0 : 0.0", "oc_disjoint")
         _K["share"] = cupy.ElementwiseKernel(
-            "float64 d, int64 L, float64 ok, float64 t, int64 m, float64 c", "float64 k",
-            "k = m <= L ? d * (ok / (1.0 + t + (m == L ? c : 0.0))) : 0.0", "oc_share")
+            "uint64 ma, uint64 mb, int64 L, float64 t, int64 m, float64 c", "float64 k",
+            "k = ((ma & mb) == 0 && m <= L) ? 1.0 / (1.0 + t + (m == L ? c : 0.0)) : 0.0", "oc_share")
     return _K
 
 
