@@ -108,6 +108,7 @@ class Walk4(Walk):
     def __init__(self, game, symmetry):
         super().__init__(game, symmetry, keep_best=False)
         self.turn_maps = _turn_maps(game)
+        self.flop_group = _flop_group(game) if len(game.board) == 3 and game.ndeal else []
         self.timing = {}                            # seconds by part (GPU kernels included once they finish)
         self._streets = {}
         self.cache = None                           # a strategy reader for the GPU (shards), else game.strat
@@ -124,9 +125,27 @@ class Walk4(Walk):
         ev, br = self._street([g.root], self.root, _xp().asarray(R[None]), np.ones(1))
         ev, br = _host(ev[0, 0]), _host(br[0, 0])
         ch = g.contrib0[:, None] * W
+        if self.cache is not None:
+            self.timing.update(self.cache.timing)
         if os.environ.get("OPENCHECK_TIMING"):
             print("walk4 seconds: " + ", ".join(f"{k} {v:.2f}" for k, v in self.timing.items()), file=sys.stderr)
+            if _xp() is not np:
+                from . import fourk
+                print("fourk kernel seconds by thresholded opponents: " + ", ".join(
+                    f"nt={nt} {t:.2f} s ({nb} blocks)" for nt, (t, nb) in sorted(fourk.report().items())), file=sys.stderr)
         return ev - ch, br - ch
+
+    def _turn_rows(self, d, sl, card):
+        """the turn card's row, with the suit swaps that fix the board and the card when its strategy file (read
+        through ShardCache) is unchanged by them: then its river cards are walked one per suit class"""
+        from .runouts import Runouts, Symmetry
+        sym = Symmetry.trivial(self.g.H)
+        if self.cache is not None and self.flop_group:
+            stab = [(cm, hm) for cm, hm in self.flop_group if cm[card] == card]
+            if stab and self.cache.invariant(card, stab):
+                sym = Symmetry([np.arange(52)] + [cm for cm, _ in stab], [np.arange(self.g.H)] + [hm for _, hm in stab])
+        ro = d.ro
+        return Runouts(ro.board, d.dealt[sl], d.groups, ro.hl, sym)
 
     # ---- one street ----
     def _street(self, roots, ro, R, w):
@@ -285,6 +304,8 @@ class Walk4(Walk):
         walked = set(cards)
         mapped = lambda r: cards[r] in self.turn_maps and self.turn_maps[cards[r]][0] in walked
         todo = sorted(range(len(d)), key=mapped)                      # the cards walked first, then their images
+        if os.environ.get("OPENCHECK_MAX_TURNS"):                     # profiling only: the answer is then wrong
+            todo = todo[:int(os.environ["OPENCHECK_MAX_TURNS"])]
         for at, r in enumerate(todo):
             if self.cache is not None:
                 ahead = [cards[x] for x in todo[at + 1:] if not mapped(x)]
@@ -299,7 +320,7 @@ class Walk4(Walk):
                 out.append((sl, e[..., hm], b[..., hm]))
                 self.loss += loss
             else:
-                child = d.make(sl)
+                child = self._turn_rows(d, sl, card)
                 par = d.parent[sl]
                 Rc = Rn[idx][:, par] * xp.asarray(child.live)[None, :, None, :]
                 before = self.loss.copy()
@@ -356,6 +377,30 @@ def _symmetrize(d, a):
     return xp.asarray(d.symmetrize(_host(a)))
 
 
+def _identity_sym(H):
+    from .runouts import Symmetry
+    return Symmetry.trivial(H)
+
+
+def _flop_group(g):
+    """[(card map, hand map)]: the suit swaps (identity excluded) that keep the flop, the hand list, the ranges and
+    every strategy before the first deal, entry by entry"""
+    from .runouts import SUIT_PERMS, hand_map
+    if len(g.board) != 3:
+        return []
+    out = []
+    for cm in SUIT_PERMS[1:]:
+        if sorted(cm[g.board]) != sorted(g.board):
+            continue
+        hm = hand_map(cm, g.hands)
+        if hm is None or not (g.r0[:, hm] == g.r0).all():
+            continue
+        if all((np.asarray(g.strat[n.id])[:, hm] == np.asarray(g.strat[n.id])).all()
+               for n in g.decisions() if n.depth == 0):
+            out.append((cm, hm))
+    return out
+
+
 def _turn_maps(g):
     """{turn card: (card whose values it takes, hand index map)} for flop spots whose turn cards are read from
     strategy shards through suit swaps, when the reach entering the turn is the same under the swap: the ranges and
@@ -391,6 +436,7 @@ class ShardCache:
     def __init__(self, game, shards):
         self.g, self.sh = game, shards
         self.card, self.groups, self.at = None, {}, {}
+        self.timing = {}
         self._next = None
 
     def prefetch(self, card):
@@ -405,6 +451,11 @@ class ShardCache:
         self._next = (src, th, box)
 
     def _load(self, card):
+        t0 = _clock()
+        self._load1(card)
+        self.timing["load"] = self.timing.get("load", 0.0) + _clock() - t0
+
+    def _load1(self, card):
         import cupy
         import zipfile
         src, cm, hm = self.sh.source(card)
@@ -419,6 +470,7 @@ class ShardCache:
             raw = np.fromfile(path, np.uint8)
         self._next = None
         want = {n.id: n for n in self.g.decisions() if n.depth >= 1}
+        self.depth = {i: n.depth for i, n in want.items()}
         H = self.g.H
         members = []                                   # (node, shape, byte offset in raw or None, array if read)
         with zipfile.ZipFile(path) as z:
@@ -492,6 +544,27 @@ class ShardCache:
         del draw
         groups["src"] = src
         self.groups, self.at = groups, at
+
+    def invariant(self, card, stab):
+        """whether card's strategies (its file, as read) are unchanged entry by entry by each (card map, hand map)
+        in stab: every node, every river card"""
+        import cupy
+        if self.card != card or self.groups.get("src") is None:
+            self._load(card)
+        if self.cm is not None:
+            return False
+        for cm, hm in stab:
+            dhm = cupy.asarray(hm)
+            for A, G in self.groups.items():
+                if A == "src":
+                    continue
+                perm = np.arange(len(G))
+                for node, (a, row) in self.at.items():
+                    if a == A and self.depth[node] == 2:
+                        perm[row:row + 52] = row + cm
+                if not bool((G[cupy.asarray(perm)][..., dhm] == G).all()):
+                    return False
+        return True
 
     def rows(self, lv, ro):
         """[n, N, A, H] for the decision nodes of level lv on the rows of ro"""
