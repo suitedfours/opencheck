@@ -80,7 +80,8 @@ class Walk:
         5 and 6 players: also the next street's terminals when that street is the last one and its runouts are one
         piece, so every river under a turn is one batch."""
         multi = self.g.k > 4 and _deals()
-        if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind not in (("dec", "end") if multi else ("dec",)) or \
+        kinds = ("dec", "end") if multi else ("dec",)
+        if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind not in kinds or \
                 not (multi or self.is_final(n)) or any(x is ro for x in self._batched.get(id(n), ())):
             return
         groups = {}                                  # id(Runouts) -> (Runouts, [(end node, reach)])
