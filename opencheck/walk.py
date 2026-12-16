@@ -77,7 +77,8 @@ class Walk:
         """4 to 6 players: work out the values of every terminal on this street in one batch (the reach at a terminal
         doesn't depend on values) and keep them for the walk. 4 players: only when no card is dealt under n."""
         multi = self.g.k > 4 and _deals()
-        if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind != "dec" or not (multi or self.is_final(n)):
+        if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind not in (("dec", "end") if multi else ("dec",)) or \
+                not (multi or self.is_final(n)):
             return
         ends = []
 

@@ -85,12 +85,15 @@ class Side:
     def at(self, q):
         return self.players.index(q)
 
-    def product(self, R, skip=None):
-        """R [T, k, H] -> [n, T]: the product of this group's reaches on each half, leaving out player skip"""
-        out = np.ones((self.n, R.shape[0]))
+    def product(self, xp, R, skip=None):
+        """R [T, k, H] (on xp) -> [n, T]: the product of this group's reaches on each half, leaving out player skip"""
+        if not hasattr(self, "_X") or self._X[0] is not xp:
+            self._X = (xp, xp.asarray(self.X))
+        X = self._X[1]
+        out = xp.ones((self.n, R.shape[0]))
         for i, q in enumerate(self.players):
             if q != skip:
-                out *= R[:, q, :].T[self.X[:, i]]
+                out *= R[:, q, :].T[X[:, i]]
         return out
 
     def best(self, who, skip=None):
@@ -128,7 +131,7 @@ def board_values(hl, s, live, R, pays, hero):
             for p in who:
                 jobs.setdefault((p, tuple(who)), []).append((t, amount))
     budget = COL_BYTES if xp is np else xp.cuda.Device().mem_info[0] // 2
-    per_col = 8 * (sa.n + sb.n) * (2 + len(A) + len(B)) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4
+    per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4
     step = max(1, min(T, budget // max(1, per_col)))
     for lo in range(0, T, step):
         cols = slice(lo, min(T, lo + step))
@@ -141,7 +144,9 @@ def board_values(hl, s, live, R, pays, hero):
 def _columns(xp, sa, sb, R, c1, jobs, H, k):
     T = R.shape[0]
     dev = (lambda a: xp.asarray(a)) if xp is not np else (lambda a: a)
-    PA, PB = dev(sa.product(R)), dev(sb.product(R))
+    clock = Clock(xp)
+    Rd = dev(R)
+    PA, PB = sa.product(xp, Rd), sb.product(xp, Rd)
     MA, MB = dev(sa.M), dev(sb.M)
     # each job: its side, the kernel's per-half factors, the columns and their amounts
     work = {"A": [], "B": []}
@@ -159,6 +164,12 @@ def _columns(xp, sa, sb, R, c1, jobs, H, k):
         work["A" if own is sa else "B"].append(dict(
             p=p, idx=idx, amt=amt, local=local, L=dev(L[:, None]), ok=dev(ok[:, None]), t=dev(t_own[:, None]),
             m=dev(m_oth.astype(np.int64)[None, :]), c=dev(c_oth[None, :]), Y=None if local else xp.zeros((own.n, len(idx)))))
+    for side, name in ((sb, "A"), (sa, "B")):           # each job's columns of the other side's products, once
+        P = PB if name == "A" else PA
+        for j in work[name]:
+            if not j["local"]:
+                j["P"] = P[:, j["idx"]]
+    clock("setup")
     bt = max(1, min(sb.n, BLOCK_BYTES // (8 * max(1, sa.n))))
     for lo in range(0, sb.n, bt):
         bl = slice(lo, min(sb.n, lo + bt))
@@ -168,11 +179,12 @@ def _columns(xp, sa, sb, R, c1, jobs, H, k):
         for j in work["A"]:
             if not j["local"]:
                 K = _share(xp, D, j["L"], j["ok"], j["t"], j["m"][:, bl], j["c"][:, bl])
-                j["Y"] += K @ PB[bl][:, j["idx"]]
+                j["Y"] += K @ j["P"][bl]
         for j in work["B"]:
             if not j["local"]:
                 K = _share(xp, D.T, j["L"][bl], j["ok"][bl], j["t"][bl], j["m"], j["c"])
-                j["Y"][bl] = K @ PA[:, j["idx"]]
+                j["Y"][bl] = K @ j["P"]
+    clock("products")
     out = np.zeros((T, k, H))
     for side, Y1, name in ((sa, YA1, "A"), (sb, YB1, "B")):
         for p in side.players:
@@ -186,11 +198,31 @@ def _columns(xp, sa, sb, R, c1, jobs, H, k):
                     acc[:, j["idx"]] += amt * f * Y1[:, j["idx"]]
                 else:
                     acc[:, j["idx"]] += amt * j["Y"]
-            acc *= dev(side.product(R, skip=p))
+            acc *= side.product(xp, Rd, skip=p)
             E = np.zeros((H, side.n))
             E[side.X[:, side.at(p)], np.arange(side.n)] = 1.0
             out[:, p, :] = _host(dev(E) @ acc).T
+    clock("read out")
     return out
+
+
+class Clock:
+    """OPENCHECK_PROFILE=1: seconds per phase of the deal products on stderr"""
+
+    def __init__(self, xp):
+        import os, time
+        self.on, self.xp, self.time = bool(os.environ.get("OPENCHECK_PROFILE")), xp, time
+        self.t = time.perf_counter()
+
+    def __call__(self, what):
+        if not self.on:
+            return
+        import sys
+        if self.xp is not np:
+            self.xp.cuda.Device().synchronize()
+        now = self.time.perf_counter()
+        print(f"deals: {what} {now - self.t:.3f} s", file=sys.stderr, flush=True)
+        self.t = now
 
 
 def _disjoint(xp, ma, mb):
