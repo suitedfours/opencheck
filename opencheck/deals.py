@@ -32,7 +32,8 @@ import numpy as np
 
 from .cards import COMBO_MASK
 
-LIMIT = 2 * 10 ** 10        # most pairs of halves on one board; bigger spots use the showdown in showdown.py
+LIMIT = 2 * 10 ** 10        # most pairs of halves on one board (dense blocks); bigger spots use showdown.py
+HALVES_LIMIT = 6 * 10 ** 7  # with PREFIX: most halves (product of the supports, both groups together)
 BLOCK_BYTES = 2 ** 28       # bytes of one block of K
 COL_BYTES = 2 ** 31         # bytes of per-terminal columns kept at once (numpy); on the GPU half its free memory
 
@@ -99,9 +100,15 @@ class Side:
                 out *= R[:, q, :].T[X[:, i]]
         return out
 
-    def best(self, s, who, skip=None):
+    def best(self, s, who, skip=None, key=None):
         """s [H] strengths on one board -> for the players of `who` in this group (but skip): the strongest strength
-        on each half (-1 if none) and how many hold it"""
+        on each half (-1 if none) and how many hold it. With a key (the board), kept for the next call."""
+        if key is not None:
+            memo = self.__dict__.setdefault("_best", {})
+            k = (key, tuple(q for q in who if q in self.players and q != skip))
+            if k not in memo:
+                memo[k] = self.best(s, who, skip)
+            return memo[k]
         idx = [i for i, q in enumerate(self.players) if q in who and q != skip]
         if not idx:
             return np.full(self.n, -1, np.int64), np.zeros(self.n)
@@ -139,6 +146,8 @@ def board_values(hl, s, live, R, pays, hero):
     budget = COL_BYTES if xp is np else xp.cuda.Device().mem_info[0] // 2
     nS = _subsets(xp, sa, sb)[0].shape[0]
     per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4 + 16 * nS
+    if PREFIX:          # one pot's Y and its players' sums by own half
+        per_col += 8 * (max(sa.n, sb.n) + sa.n * len(A) + sb.n * len(B))
     C = N * T
     step = max(1, min(C, budget // max(1, per_col)))
     Rf = R.reshape(C, k, H)
@@ -162,23 +171,38 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     # the no-shared-card products by inclusion-exclusion on the shared cards: sum over b avoiding a of PB(b) is
     # sum over card sets S in a of (-1)^|S| times the PB weight of halves b that hold all of S
     YA1, YB1 = UA.T @ (UB @ PB), UB.T @ (UA @ PA)
+    extra = {}                                  # p -> own halves x columns: the pot products of _prefix, times amounts
     for (r, p, who), cols in jobs.items():
         own, other = (sa, sb) if p in sa.players else (sb, sa)
         L = s[r][own.X[:, own.at(p)]].astype(np.int64)
-        m_own, c_own = own.best(s[r], who, skip=p)
+        m_own, c_own = own.best(s[r], who, skip=p, key=r)
         ok = (m_own <= L).astype(np.float64)
         t_own = np.where(m_own == L, c_own, 0.0)
         idx = dev(np.array([t for t, _ in cols]))
         amt = np.array([a for _, a in cols])
-        m_oth, c_oth = other.best(s[r], who)
+        m_oth, c_oth = other.best(s[r], who, key=r)
         j = dict(p=p, idx=idx, amt=amt, local=bool((m_oth < 0).all()), ok=dev(ok[:, None]), t=dev(t_own[:, None]))
         work["A" if own is sa else "B"].append(j)
         if j["local"]:
             continue
         # p's share is 0 unless p beats the rest of its own group (ok) and every hand of the other group's players
-        # in the pot (m <= L). Own halves with ok, by p's strength, and the other group's halves by m: each block
-        # of the other side then only meets a run of the strongest own halves.
+        # in the pot (m <= L).
         rows = np.nonzero(ok)[0]
+        if PREFIX:
+            ia, ib, nS = common_index(xp, sa, sb)
+            Y = _prefix(xp, (ia, ib, nS) if own is sa else (ib, ia, nS), other.n, s[r], rows, L, t_own, m_oth,
+                        c_oth, (PB if own is sa else PA), idx, _last(sa, (id(other), r, who)), clock)
+            ex = extra.get(p)
+            if ex is None:
+                ex = extra[p] = xp.zeros((own.n, T))
+            part = ex[:, idx]
+            part[dev(rows)] += dev(amt[None, :]) * Y
+            ex[:, idx] = part
+            del Y, part
+            j["done"] = True
+            continue
+        # Dense blocks: own halves with ok, by p's strength, and the other group's halves by m: each block of the
+        # other side then only meets a run of the strongest own halves.
         rows = rows[np.argsort(L[rows], kind="stable")]
         order = np.argsort(m_oth, kind="stable")
         P = (PB if own is sa else PA)[dev(order)][:, idx]
@@ -201,8 +225,10 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     for side, Y1, name in ((sa, YA1, "A"), (sb, YB1, "B")):
         for p in side.players:
             acc = Y1 * dev(c1[:, p][None, :])
+            if p in extra:
+                acc += extra.pop(p)
             for j in work[name]:
-                if j["p"] != p:
+                if j["p"] != p or j.get("done"):
                     continue
                 amt = dev(j["amt"][None, :])
                 if j["local"]:
@@ -214,9 +240,8 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
                     sub[rows] += amt * Y
                     acc[:, j["idx"]] = sub
             acc *= side.product(xp, Rd, skip=p)
-            E = np.zeros((H, side.n))
-            E[side.X[:, side.at(p)], np.arange(side.n)] = 1.0
-            out[:, p, :] = _host(dev(E) @ acc).T
+            E = _csr(xp, dev(side.X[:, side.at(p)]), dev(np.arange(side.n)), H, side.n)
+            out[:, p, :] = _host(E @ acc).T
     clock("read out")
     return out
 
@@ -240,6 +265,26 @@ class Clock:
         self.t = now
 
 
+def common_index(xp, sa, sb):
+    """for each side, [n, 2^c] int32: the index of each card subset of each half in the sorted list of card sets
+    both sides hold (the empty set included), -1 when only this side holds it; and that list's length"""
+    got = getattr(sa, "_cidx", None)
+    if got is not None and got[0] is sb and got[1] is xp:
+        return got[2]
+    subs = [submasks(xp, side)[0] for side in (sa, sb)]
+    common = xp.unique(subs[0])
+    common = common[_member(xp, xp.unique(subs[1]), common)]
+    out = []
+    for sub in subs:
+        pos = xp.searchsorted(common, sub)
+        hit = (pos < len(common)) & (common[xp.minimum(pos, len(common) - 1)] == sub)
+        out.append(xp.where(hit, pos, -1).astype(np.int32))
+    for side in (sa, sb):
+        side._sub = None                     # the masks were only needed for this
+    sa._cidx = (sb, xp, (out[0], out[1], len(common)))
+    return sa._cidx[2]
+
+
 def _subsets(xp, sa, sb):
     """sparse UA [S, nA], UB [S, nB]: UB[S, b] = 1 when half b holds every card of S, UA[S, a] = (-1)^|S| when half
     a does, over the card sets S both sides hold (the empty set included). Then (UA^T UB)[a, b] = sum over S in
@@ -247,34 +292,30 @@ def _subsets(xp, sa, sb):
     key = getattr(sa, "_subsets", None)
     if key is not None and key[0] is sb and key[1] is xp:
         return key[2]
-    sets = []
-    for side in (sa, sb):
-        cards = np.sort(np.unpackbits(side.M.view(np.uint8).reshape(-1, 8), axis=1, bitorder="little").nonzero()[1]
-                        .reshape(side.n, -1), 1).astype(np.uint64)
-        m = cards.shape[1]
-        sub = np.zeros((side.n, 1 << m), np.uint64)
-        size = np.zeros(1 << m, np.int64)
-        for j in range(1, 1 << m):
-            low = j & -j
-            i = low.bit_length() - 1
-            sub[:, j] = sub[:, j ^ low] | (np.uint64(1) << cards[:, i])
-            size[j] = size[j ^ low] + 1
-        sets.append((sub, size))
-    common = np.intersect1d(np.unique(sets[0][0]), np.unique(sets[1][0]))
+    ia, ib, nS = common_index(xp, sa, sb)
     out = []
-    for side, (sub, size), sign in ((sa, sets[0], True), (sb, sets[1], False)):
-        pos = np.searchsorted(common, sub)
-        hit = (pos < len(common)) & (common[np.minimum(pos, len(common) - 1)] == sub)
-        rows, cols = pos[hit], np.nonzero(hit)[0]
-        val = np.where(size[np.nonzero(hit)[1]] % 2, -1.0, 1.0) if sign else np.ones(len(rows))
+    for side, idx, signed in ((sa, ia, True), (sb, ib, False)):
+        sign = np.where(np.array([bin(x).count("1") for x in range(idx.shape[1])]) % 2, -1.0, 1.0)
         if xp is np:
-            out.append(_Sparse(rows, cols, val, (len(common), side.n)))
-        else:
-            from cupyx.scipy.sparse import csr_matrix
-            rows, cols, val = xp.asarray(rows), xp.asarray(cols), xp.asarray(val)
-            out.append(csr_matrix((val, (rows, cols)), shape=(len(common), side.n)))
+            rows, j = np.nonzero(idx >= 0)
+            out.append(_Sparse(idx[rows, j], rows, sign[j] if signed else np.ones(len(rows)), (nS, side.n)))
+            continue
+        # the transpose as CSR with rows (halves) in order, so no sort and no int64 coordinate lists
+        from cupyx.scipy.sparse import csr_matrix
+        ok = idx >= 0
+        ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(ok.sum(1))]).astype(np.int32)
+        val = (xp.broadcast_to(xp.asarray(sign), idx.shape) if signed else xp.ones(idx.shape))[ok]
+        out.append(csr_matrix((val, idx[ok], ptr), shape=(side.n, nS)).T)
+        del ok, val
     sa._subsets = (sb, xp, tuple(out))
     return sa._subsets[2]
+
+
+def _sp(xp, r, c, v, shape):
+    if xp is np:
+        return _Sparse(r, c, v, shape)
+    from cupyx.scipy.sparse import csr_matrix
+    return csr_matrix((v, (r, c)), shape=shape)
 
 
 class _Sparse:
@@ -291,6 +332,133 @@ class _Sparse:
         out = np.zeros((self.shape[0], P.shape[1]))
         np.add.at(out, self.rows, self.val[:, None] * P[self.cols])
         return out
+
+
+PREFIX = True       # the pot products by inclusion-exclusion and strength prefix sums (_prefix); False: dense blocks
+
+
+def submasks(xp, side):
+    """every card subset of each half: masks [n, 2^c] (uint64, on xp) and (-1)^|S| per subset index [2^c]"""
+    got = getattr(side, "_sub", None)
+    if got is not None and got[0] is xp:
+        return got[1], got[2]
+    cards = np.sort(np.unpackbits(side.M.view(np.uint8).reshape(-1, 8), axis=1, bitorder="little").nonzero()[1]
+                    .reshape(side.n, -1), 1).astype(np.uint64)
+    c = cards.shape[1]
+    bits = [xp.asarray(np.uint64(1) << cards[:, i]) for i in range(c)]
+    sub = xp.zeros((side.n, 1 << c), np.uint64)
+    size = np.zeros(1 << c, np.int64)
+    for j in range(1, 1 << c):
+        low = j & -j
+        i = low.bit_length() - 1
+        sub[:, j] = sub[:, j ^ low] | bits[i]
+        size[j] = size[j ^ low] + 1
+    sign = np.where(size % 2, -1.0, 1.0)
+    side._sub = (xp, sub, sign)
+    return sub, sign
+
+
+def _prefix(xp, cidx, n_other, s, rows, L, t_own, m_oth, c_oth, P, idx, cache, clock):
+    """Y [len(rows), len(idx)]: for own halves `rows`, sum over other halves b with no card in common and m_b <= L
+    of P(b) / (1 + t + [m_b = L] c_b), at columns idx of P. [a and b share no card] = sum over card sets S held by
+    both of (-1)^|S|, so on a grid of (S, level) cells:
+      Y(a) = sum over S in a of (-1)^|S| (Cum(S, < L_a) / (1 + t_a) + Q_(t_a)(S, L_a))
+    Cum(S, < L) = sum of P(b) over b holding S with m_b < L (a prefix sum over S's levels), and Q_t(S, L) = sum of
+    P(b) / (1 + t + c_b) over b holding S with m_b = L. Levels are strength ranks; slot 0 holds the halves with no
+    player of the pot, slot l + 1 rank l. cidx: own and other halves' subset indices into the common card sets
+    (common_index). `cache` keeps the other side's cells for one (board, pot), shared by its players."""
+    dev = (lambda a: xp.asarray(a)) if xp is not np else (lambda a: a)
+    io, ix, nS = cidx
+    u = np.unique(s)
+    G = len(u) + 1                                      # level slots per card set
+    if "E" not in cache:
+        slot = dev(np.where(m_oth < 0, 0, np.searchsorted(u, np.maximum(m_oth, 0)) + 1).astype(np.int64))
+        if xp is np:
+            b, jj = np.nonzero(ix >= 0)
+            cache["E"] = _Sparse(ix[b, jj].astype(np.int64) * G + slot[b], b, np.ones(len(b)), (nS * G, n_other))
+        else:                       # the transpose as CSR, rows (halves) in order: no sort
+            from cupyx.scipy.sparse import csr_matrix
+            ok = ix >= 0
+            ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(ok.sum(1))]).astype(np.int32)
+            cells = (ix.astype(np.int64) * G + slot[:, None])[ok].astype(np.int32)
+            del ok
+            cache["E"] = csr_matrix((xp.ones(len(cells)), cells, ptr), shape=(n_other, nS * G)).T
+            del cells
+        cache["cw"] = dev(c_oth.astype(np.float64))
+        clock("prefix: cells")
+    E, cw = cache["E"], cache["cw"]
+    La = dev(np.searchsorted(u, L[rows]).astype(np.int64))           # rank: Cum at slot La, Q at slot La + 1
+    t = dev(t_own[rows].astype(np.int64))
+    rws = dev(rows.astype(np.int64))
+    J = io.shape[1]
+    C = len(idx)
+    Y = xp.zeros((len(rows), C))
+    cstep = max(1, min(C, COL_CHUNK // max(1, 4 * 8 * max(n_other, nS * G))))
+    for lo in range(0, C, cstep):
+        hi = min(C, lo + cstep)
+        c = hi - lo
+        Pc = P[:, idx[lo:hi]]
+        V = E @ xp.concatenate([Pc] + [Pc / (1.0 + tt + cw)[:, None] for tt in range(3)], 1)   # [nS G, 4 c]
+        del Pc
+        V = V.reshape(nS, G, 4 * c)
+        V[:, :, :c] = xp.cumsum(V[:, :, :c], axis=1)                                          # Cum
+        V = xp.ascontiguousarray(V.reshape(nS * G, 4 * c))
+        if xp is np:
+            Yc = Y[:, lo:hi]
+            sign = np.where(np.array([bin(x).count("1") for x in range(J)]) % 2, -1.0, 1.0)
+            for j in range(J):
+                k = io[rows, j].astype(np.int64)
+                a = k >= 0
+                base = k[a] * G + La[a]
+                Yc[a] += (sign[j] / (1.0 + t[a]))[:, None] * V[base, :c]
+                Yc[a] += sign[j] * V[(base + 1)[:, None], (1 + t[a])[:, None] * c + np.arange(c)[None]]
+        else:
+            Yc = xp.empty((len(rows), c))
+            n = len(rows)
+            _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rws, La, t, V, Yc, np.int64(n), np.int32(J),
+                                                                     np.int32(c), np.int64(G)))
+            Y[:, lo:hi] = Yc
+        del V, Yc
+    clock("prefix: products")
+    return Y
+
+
+def _last(holder, key):
+    """one cache entry: the other side's keys for the latest (side, board, pot), shared by the pot's players"""
+    got = getattr(holder, "_pcache", None)
+    if got is None or got[0] != key:
+        holder._pcache = got = (key, {})
+    return got[1]
+
+
+COL_CHUNK = 2 ** 33         # bytes of _prefix's right-hand sides and key table per pass of columns
+
+
+def _member(xp, sorted_set, x):
+    pos = xp.minimum(xp.searchsorted(sorted_set, x), len(sorted_set) - 1)
+    return sorted_set[pos] == x
+
+
+def _csr(xp, rows, cols, nr, nc):
+    if xp is np:
+        return _Sparse(rows, cols, np.ones(len(rows)), (nr, nc))
+    from cupyx.scipy.sparse import csr_matrix
+    return csr_matrix((xp.ones(len(rows)), (rows, cols)), shape=(nr, nc))
+
+
+def _segcumsum(xp, V, seg):
+    """inclusive prefix sums of V's rows within runs of equal seg (each run summed on its own)"""
+    start = xp.ones(len(seg), bool)
+    start[1:] = seg[1:] != seg[:-1]
+    out = V.copy()
+    run = xp.cumsum(start) - 1
+    first = xp.nonzero(start)[0]
+    length = xp.diff(xp.concatenate([first, xp.asarray([len(seg)])]))
+    offs = xp.arange(len(seg)) - first[run]
+    for d in range(1, int(length.max()) if len(seg) else 0):
+        sel = xp.nonzero(offs == d)[0]
+        out[sel] += out[sel - 1]
+    return out
 
 
 def _share(xp, ma, mb, L, t, m, c):
@@ -310,6 +478,25 @@ def _gpu_kernels():
         _K["share"] = cupy.ElementwiseKernel(
             "uint64 ma, uint64 mb, int64 L, float64 t, int64 m, float64 c", "float64 k",
             "k = ((ma & mb) == 0 && m <= L) ? 1.0 / (1.0 + t + (m == L ? c : 0.0)) : 0.0", "oc_share")
+        # Y[a, c] = sum over subsets j of a (in order) of (-1)^|j| (Cum[lt] / (1 + t_a) + Q_(t_a)[eq])
+        _K["gather"] = cupy.RawKernel(r"""
+extern "C" __global__ void oc_gather(const int* io, const long long* rows, const long long* La, const long long* t,
+                                     const double* V, double* Y, long long n, int J, int C, long long G) {
+    long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i >= n * C) return;
+    long long a = i / C;
+    int c = (int)(i % C);
+    long long ta = t[a], r = rows[a], l = La[a];
+    double inv = 1.0 / (1.0 + (double)ta), y = 0.0;
+    for (int j = 0; j < J; j++) {
+        int k = io[r * J + j];
+        if (k < 0) continue;
+        double sg = (__popc(j) & 1) ? -1.0 : 1.0;
+        long long cell = (long long)k * G + l;
+        y += sg * (inv * V[cell * 4 * C + c] + V[(cell + 1) * 4 * C + (1 + ta) * C + c]);
+    }
+    Y[i] = y;
+}""", "oc_gather")
     return _K
 
 
@@ -328,4 +515,7 @@ def fits(ro, R, hero):
     """whether this street's boards are small enough for the deal products (all its boards share one list of halves)"""
     k = R.shape[1]
     support = [np.nonzero((ro.live & ((R[:, q] > 0) | hero[:, q])).any(0))[0] for q in range(k)]
+    if PREFIX:
+        A, B = split(k, support)
+        return sum(float(np.prod([len(support[q]) for q in G])) for G in (A, B)) <= HALVES_LIMIT
     return pairs_estimate(k, support) <= LIMIT
