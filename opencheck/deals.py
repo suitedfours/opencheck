@@ -435,19 +435,20 @@ def _pots(xp, sa, sb, s, R, jobs, out):
             ci = idx[lo:lo + step]
             Rd = dev(R[ci])
             Po = other.product(xp, Rd)
-            for p, rows, La, t, hand in prep:
-                Y = _prefix(xp, (ia, ib, nS) if a_own else (ib, ia, nS), other, G, rows, La, t, slot, c_oth, Po,
-                            cache, clock)
+            Ys = _prefix(xp, (ia, ib, nS) if a_own else (ib, ia, nS), other, G, [x[1:4] for x in prep], slot, c_oth,
+                         Po, cache, clock)
+            for (p, rows, La, t, hand), Y in zip(prep, Ys):
                 Y *= own.product(xp, Rd, skip=p)[rows] * dev(amt[None, lo:lo + step])
                 E = _csr(xp, hand, xp.arange(len(rows)), H, len(rows))
                 out[ci, p, :] += _host(E @ Y).T
-                del Y, E
+                del E
+            del Ys, Y
             del Po, Rd
         clock("pots")
 
 
-def _prefix(xp, cidx, other, G, rows, La, t, slot, c_oth, P, cache, clock):
-    """Y [len(rows), C]: for own halves `rows`, sum over other halves b with no card in common and m_b <= L of
+def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
+    """[Y [len(rows), C]] for each (rows, La, t) in own: for own halves `rows`, sum over other halves b with no card in common and m_b <= L of
     P(b) / (1 + t + [m_b = L] c_b). [a and b share no card] = sum over card sets S held by both of (-1)^|S|, so on
     a grid of (S, level) cells:
       Y(a) = sum over S in a of (-1)^|S| (Cum(S, < L_a) / (1 + t_a) + sum over c of Q_c(S, L_a) / (1 + t_a + c))
@@ -473,7 +474,7 @@ def _prefix(xp, cidx, other, G, rows, La, t, slot, c_oth, P, cache, clock):
     nblk = len(blocks)
     J = io.shape[1]
     C = P.shape[1]
-    Y = xp.zeros((len(rows), C))
+    Ys = [xp.zeros((len(rows), C)) for rows, _, _ in own]
     cstep = max(1, min(C, COL_CHUNK // max(1, (nblk + 1) * 8 * max(other.n, nS * G))))
     for lo in range(0, C, cstep):
         hi = min(C, lo + cstep)
@@ -484,31 +485,34 @@ def _prefix(xp, cidx, other, G, rows, La, t, slot, c_oth, P, cache, clock):
         del Pc
         V = xp.ascontiguousarray(V)                        # the sparse product may come back column-major
         Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nblk * c)[:, :, :c], axis=1).reshape(nS * G, c))
-        if xp is np:
-            Yc = Y[:, lo:hi]
-            sign = np.where(np.array([bin(x).count("1") for x in range(J)]) % 2, -1.0, 1.0)
-            for j in range(J):
-                k = io[rows, j].astype(np.int64)
-                a = k >= 0
-                base = k[a] * G + La[a]
-                ta = t[a][:, None].astype(np.float64)
-                eq = V[base + 1]
-                y = Cum[base] / (1.0 + ta)
-                if nblk == 1:
-                    y += eq[:, :c] / (2.0 + ta)
-                for b in range(1, nblk):
-                    y += eq[:, b * c:(b + 1) * c] / (1.0 + ta + b)
-                Yc[a] += sign[j] * y
-        else:
-            Yc = xp.empty((len(rows), c))
-            n = len(rows)
-            _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rows.astype(np.int64), La, t, Cum, V, Yc,
-                                                                     np.int64(n), np.int32(J), np.int32(c),
-                                                                     np.int64(G), np.int32(nblk)))
-            Y[:, lo:hi] = Yc
-        del V, Cum, Yc
-    clock("prefix: products")
-    return Y
+        clock("prefix: cells x P")
+        for (rows, La, t), Y in zip(own, Ys):
+            if xp is np:
+                Yc = Y[:, lo:hi]
+                sign = np.where(np.array([bin(x).count("1") for x in range(J)]) % 2, -1.0, 1.0)
+                for j in range(J):
+                    k = io[rows, j].astype(np.int64)
+                    a = k >= 0
+                    base = k[a] * G + La[a]
+                    ta = t[a][:, None].astype(np.float64)
+                    eq = V[base + 1]
+                    y = Cum[base] / (1.0 + ta)
+                    if nblk == 1:
+                        y += eq[:, :c] / (2.0 + ta)
+                    for b in range(1, nblk):
+                        y += eq[:, b * c:(b + 1) * c] / (1.0 + ta + b)
+                    Yc[a] += sign[j] * y
+            else:
+                Yc = xp.empty((len(rows), c))
+                n = len(rows)
+                _gpu_kernels()["gather"]((-(-(n * c) // 256),), (256,), (io, rows.astype(np.int64), La, t, Cum, V, Yc,
+                                                                         np.int64(n), np.int32(J), np.int32(c),
+                                                                         np.int64(G), np.int32(nblk)))
+                Y[:, lo:hi] = Yc
+                del Yc
+        del V, Cum
+        clock("prefix: gather")
+    return Ys
 
 
 def _last(holder, key):
