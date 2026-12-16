@@ -133,7 +133,8 @@ def board_values(hl, s, live, R, pays, hero):
                 for p in who:
                     jobs.setdefault((r, p, tuple(who)), []).append((r * T + t, amount))
     budget = COL_BYTES if xp is np else xp.cuda.Device().mem_info[0] // 2
-    per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4
+    nS = _subsets(xp, sa, sb)[0].shape[0]
+    per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4 + 16 * nS
     C = N * T
     step = max(1, min(C, budget // max(1, per_col)))
     Rf = R.reshape(C, k, H)
@@ -154,7 +155,10 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     MA, MB = dev(sa.M), dev(sb.M)
     # each job: its side, the kernel's per-half factors, the columns and their amounts
     work = {"A": [], "B": []}
-    YA1, YB1 = xp.zeros((sa.n, T)), xp.zeros((sb.n, T))
+    UA, UB = _subsets(xp, sa, sb)
+    # the no-shared-card products by inclusion-exclusion on the shared cards: sum over b avoiding a of PB(b) is
+    # sum over card sets S in a of (-1)^|S| times the PB weight of halves b that hold all of S
+    YA1, YB1 = UA.T @ (UB @ PB), UB.T @ (UA @ PA)
     for (r, p, who), cols in jobs.items():
         own, other = (sa, sb) if p in sa.players else (sb, sa)
         L = s[r][own.X[:, own.at(p)]].astype(np.int64)
@@ -177,9 +181,9 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     bt = max(1, min(sb.n, BLOCK_BYTES // (8 * max(1, sa.n))))
     for lo in range(0, sb.n, bt):
         bl = slice(lo, min(sb.n, lo + bt))
+        if not any(not j["local"] for j in work["A"] + work["B"]):
+            break
         D = _disjoint(xp, MA[:, None], MB[None, bl])
-        YA1 += D @ PB[bl]
-        YB1[bl] = D.T @ PA
         for j in work["A"]:
             if not j["local"]:
                 K = _share(xp, D, j["L"], j["ok"], j["t"], j["m"][:, bl], j["c"][:, bl])
@@ -227,6 +231,59 @@ class Clock:
         now = self.time.perf_counter()
         print(f"deals: {what} {now - self.t:.3f} s", file=sys.stderr, flush=True)
         self.t = now
+
+
+def _subsets(xp, sa, sb):
+    """sparse UA [S, nA], UB [S, nB]: UB[S, b] = 1 when half b holds every card of S, UA[S, a] = (-1)^|S| when half
+    a does, over the card sets S both sides hold (the empty set included). Then (UA^T UB)[a, b] = sum over S in
+    a and b of (-1)^|S| = 1 if a and b share no card, else 0."""
+    key = getattr(sa, "_subsets", None)
+    if key is not None and key[0] is sb and key[1] is xp:
+        return key[2]
+    sets = []
+    for side in (sa, sb):
+        cards = np.sort(np.unpackbits(side.M.view(np.uint8).reshape(-1, 8), axis=1, bitorder="little").nonzero()[1]
+                        .reshape(side.n, -1), 1).astype(np.uint64)
+        m = cards.shape[1]
+        sub = np.zeros((side.n, 1 << m), np.uint64)
+        size = np.zeros(1 << m, np.int64)
+        for j in range(1, 1 << m):
+            low = j & -j
+            i = low.bit_length() - 1
+            sub[:, j] = sub[:, j ^ low] | (np.uint64(1) << cards[:, i])
+            size[j] = size[j ^ low] + 1
+        sets.append((sub, size))
+    common = np.intersect1d(np.unique(sets[0][0]), np.unique(sets[1][0]))
+    out = []
+    for side, (sub, size), sign in ((sa, sets[0], True), (sb, sets[1], False)):
+        pos = np.searchsorted(common, sub)
+        hit = (pos < len(common)) & (common[np.minimum(pos, len(common) - 1)] == sub)
+        rows, cols = pos[hit], np.nonzero(hit)[0]
+        val = np.where(size[np.nonzero(hit)[1]] % 2, -1.0, 1.0) if sign else np.ones(len(rows))
+        if xp is np:
+            out.append(_Sparse(rows, cols, val, (len(common), side.n)))
+        else:
+            from cupyx.scipy.sparse import csr_matrix
+            rows, cols, val = xp.asarray(rows), xp.asarray(cols), xp.asarray(val)
+            out.append(csr_matrix((val, (rows, cols)), shape=(len(common), side.n)))
+    sa._subsets = (sb, xp, tuple(out))
+    return sa._subsets[2]
+
+
+class _Sparse:
+    """a sparse matrix from (row, column, value) entries, enough of one for the products above (numpy only)"""
+
+    def __init__(self, rows, cols, val, shape):
+        self.rows, self.cols, self.val, self.shape = rows, cols, val, shape
+
+    @property
+    def T(self):
+        return _Sparse(self.cols, self.rows, self.val, self.shape[::-1])
+
+    def __matmul__(self, P):
+        out = np.zeros((self.shape[0], P.shape[1]))
+        np.add.at(out, self.rows, self.val[:, None] * P[self.cols])
+        return out
 
 
 def _disjoint(xp, ma, mb):
