@@ -35,7 +35,7 @@ class FormatError(Exception):
 
 
 class Node:
-    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "groups", "m", "pay", "child", "path")
+    __slots__ = ("kind", "player", "acts", "kids", "id", "depth", "groups", "m", "pay", "child", "path", "total")
 
 
 def _num(x):
@@ -148,6 +148,7 @@ class Game:
     def _node(self, t, s, path):
         n = Node()
         n.depth, n.groups = s["ndeal"], s["groups"]
+        n.total = tuple(s["total"])                 # chips each player has put in when the node is reached
         ins = [q for q in range(self.k) if s["active"][q]]
         if "player" in t:
             p = t["player"]
