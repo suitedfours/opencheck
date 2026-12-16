@@ -74,19 +74,18 @@ def pairs_estimate(k, support):
 
 
 class Side:
-    """one group's halves on one board: hands X [n, g], masks, strengths S [n, g]; reach products per terminal"""
+    """one group's halves: hands X [n, g] and card masks; the reach products per column"""
 
-    def __init__(self, players, support, masks, s):
+    def __init__(self, players, support, masks):
         self.players = players
         self.X, self.M = halves(players, support, masks)
-        self.S = s[self.X]
         self.n = len(self.M)
 
     def at(self, q):
         return self.players.index(q)
 
     def product(self, xp, R, skip=None):
-        """R [T, k, H] (on xp) -> [n, T]: the product of this group's reaches on each half, leaving out player skip"""
+        """R [C, k, H] (on xp) -> [n, C]: the product of this group's reaches on each half, leaving out player skip"""
         if not hasattr(self, "_X") or self._X[0] is not xp:
             self._X = (xp, xp.asarray(self.X))
         X = self._X[1]
@@ -96,52 +95,57 @@ class Side:
                 out *= R[:, q, :].T[X[:, i]]
         return out
 
-    def best(self, who, skip=None):
-        """for the players of `who` in this group (but skip): the strongest strength on each half (-1 if none) and
-        how many hold it"""
+    def best(self, s, who, skip=None):
+        """s [H] strengths on one board -> for the players of `who` in this group (but skip): the strongest strength
+        on each half (-1 if none) and how many hold it"""
         idx = [i for i, q in enumerate(self.players) if q in who and q != skip]
         if not idx:
             return np.full(self.n, -1, np.int64), np.zeros(self.n)
-        S = self.S[:, idx]
+        S = s[self.X[:, idx]]
         m = S.max(1)
-        return m, (S == m[:, None]).sum(1).astype(np.float64)
+        return m.astype(np.int64), (S == m[:, None]).sum(1).astype(np.float64)
 
 
 def board_values(hl, s, live, R, pays, hero):
-    """one board: s [H] strengths, live [H] hands that miss the board, R [T, k, H] reaches at T terminals, pays
-    their Payouts, hero [T, k, H] hands whose values are wanted -> values [T, k, H]"""
+    """N boards that differ in their last cards: s [N, H] strengths, live [N, H] hands that miss the board, R [N, T,
+    k, H] reaches at T terminals, pays their Payouts, hero [N, T, k, H] hands whose values are wanted -> values
+    [N, T, k, H]. Every board shares one list of halves (a hand that touches a board has no reach there), and each
+    (board, terminal) is a column."""
     xp = _xp()
-    T, k, H = R.shape
+    N, T, k, H = R.shape
     masks = COMBO_MASK[hl.ids].astype(np.uint64)
-    support = [np.nonzero(live & ((R[:, q] > 0).any(0) | hero[:, q].any(0)))[0] for q in range(k)]
+    support = [np.nonzero((live[:, None] & ((R[:, :, q] > 0) | hero[:, :, q])).any((0, 1)))[0] for q in range(k)]
     A, B = split(k, support)
-    sa, sb = Side(A, support, masks, s), Side(B, support, masks, s)
-    out = np.zeros((T, k, H))
+    sa, sb = Side(A, support, masks), Side(B, support, masks)
+    out = np.zeros((N * T, k, H))
     if sa.n == 0 or sb.n == 0:
-        return out
-    # what each player's value needs: c1 [T, k] times the no-shared-card kernel, and (p, who) -> [(t, amount)]
-    c1 = np.zeros((T, k))
+        return out.reshape(N, T, k, H)
+    # what each column needs: c1 [N T, k] times the no-shared-card kernel, and (board, p, who) -> [(column, amount)]
+    c1 = np.zeros((N * T, k))
     jobs = {}
     for t, pay in enumerate(pays):
-        c1[t] -= pay.contrib
+        c1[t::T] -= pay.contrib
         for who, amount in pay.pots:
             if len(who) == 1:
-                c1[t, who[0]] += amount
+                c1[t::T, who[0]] += amount
                 continue
-            for p in who:
-                jobs.setdefault((p, tuple(who)), []).append((t, amount))
+            for r in range(N):
+                for p in who:
+                    jobs.setdefault((r, p, tuple(who)), []).append((r * T + t, amount))
     budget = COL_BYTES if xp is np else xp.cuda.Device().mem_info[0] // 2
     per_col = 8 * (sa.n + sb.n) * (6 + k) + 8 * (sa.n * len(A) + sb.n * len(B)) * 4
-    step = max(1, min(T, budget // max(1, per_col)))
-    for lo in range(0, T, step):
-        cols = slice(lo, min(T, lo + step))
-        sub = {key: [(t - lo, a) for t, a in v if lo <= t < cols.stop] for key, v in jobs.items()}
+    C = N * T
+    step = max(1, min(C, budget // max(1, per_col)))
+    Rf = R.reshape(C, k, H)
+    for lo in range(0, C, step):
+        cols = slice(lo, min(C, lo + step))
+        sub = {key: [(c - lo, a) for c, a in v if lo <= c < cols.stop] for key, v in jobs.items()}
         sub = {key: v for key, v in sub.items() if v}
-        out[cols] = _columns(xp, sa, sb, R[cols], c1[cols], sub, H, k)
-    return np.where(hero, out, 0.0)
+        out[cols] = _columns(xp, sa, sb, s, Rf[cols], c1[cols], sub, H, k)
+    return np.where(hero, out.reshape(N, T, k, H), 0.0)
 
 
-def _columns(xp, sa, sb, R, c1, jobs, H, k):
+def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     T = R.shape[0]
     dev = (lambda a: xp.asarray(a)) if xp is not np else (lambda a: a)
     clock = Clock(xp)
@@ -151,19 +155,19 @@ def _columns(xp, sa, sb, R, c1, jobs, H, k):
     # each job: its side, the kernel's per-half factors, the columns and their amounts
     work = {"A": [], "B": []}
     YA1, YB1 = xp.zeros((sa.n, T)), xp.zeros((sb.n, T))
-    for (p, who), cols in jobs.items():
+    for (r, p, who), cols in jobs.items():
         own, other = (sa, sb) if p in sa.players else (sb, sa)
-        L = own.S[:, own.at(p)].astype(np.int64)
-        m_own, c_own = own.best(who, skip=p)
+        L = s[r][own.X[:, own.at(p)]].astype(np.int64)
+        m_own, c_own = own.best(s[r], who, skip=p)
         ok = (m_own <= L).astype(np.float64)
         t_own = np.where(m_own == L, c_own, 0.0)
         idx = dev(np.array([t for t, _ in cols]))
         amt = np.array([a for _, a in cols])
-        m_oth, c_oth = other.best(who)
+        m_oth, c_oth = other.best(s[r], who)
         local = bool((m_oth < 0).all())
         work["A" if own is sa else "B"].append(dict(
             p=p, idx=idx, amt=amt, local=local, L=dev(L[:, None]), ok=dev(ok[:, None]), t=dev(t_own[:, None]),
-            m=dev(m_oth.astype(np.int64)[None, :]), c=dev(c_oth[None, :]), Y=None if local else xp.zeros((own.n, len(idx)))))
+            m=dev(m_oth[None, :]), c=dev(c_oth[None, :]), Y=None if local else xp.zeros((own.n, len(idx)))))
     for side, name in ((sb, "A"), (sa, "B")):           # each job's columns of the other side's products, once
         P = PB if name == "A" else PA
         for j in work[name]:
@@ -259,17 +263,12 @@ def street(ro, Rs, pays, heroes):
     hero = np.stack(heroes, 1)
     contested = any(len(who) > 1 for pay in pays for who, _ in pay.pots)
     s = ro.strength() if contested else np.zeros((N, ro.hl.n), np.int64)
-    out = np.zeros(R.shape)
-    for r in range(N):
-        out[r] = board_values(ro.hl, s[r], ro.live[r], R[r], pays, hero[r])
+    out = board_values(ro.hl, s, ro.live, R, pays, hero)
     return [out[:, t] for t in range(len(Rs))]
 
 
 def fits(ro, R, hero):
-    """whether this street's boards are small enough for the deal products"""
+    """whether this street's boards are small enough for the deal products (all its boards share one list of halves)"""
     k = R.shape[1]
-    for r in range(len(ro)):
-        support = [np.nonzero(ro.live[r] & ((R[r, q] > 0) | hero[r, q]))[0] for q in range(k)]
-        if pairs_estimate(k, support) > LIMIT:
-            return False
-    return True
+    support = [np.nonzero((ro.live & ((R[:, q] > 0) | hero[:, q])).any(0))[0] for q in range(k)]
+    return pairs_estimate(k, support) <= LIMIT
