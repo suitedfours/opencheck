@@ -35,6 +35,7 @@ class Walk:
         self.pre = {}                                # first deal node -> pieces walked in other processes
         self.done = {}                               # terminal -> values worked out with the rest of its street
         self._final = {}
+        self._batched = {}                           # id(node) -> Runouts whose street under it is worked out
         self.progress = None                         # a Progress, to report the first deal's runouts as they finish
 
     def reach(self):
@@ -75,33 +76,47 @@ class Walk:
 
     def _street(self, n, ro, R):
         """4 to 6 players: work out the values of every terminal on this street in one batch (the reach at a terminal
-        doesn't depend on values) and keep them for the walk. 4 players: only when no card is dealt under n."""
+        doesn't depend on values) and keep them for the walk. 4 players: only when no card is dealt under n.
+        5 and 6 players: also the next street's terminals when that street is the last one and its runouts are one
+        piece, so every river under a turn is one batch."""
         multi = self.g.k > 4 and _deals()
         if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind not in (("dec", "end") if multi else ("dec",)) or \
-                not (multi or self.is_final(n)):
+                not (multi or self.is_final(n)) or any(x is ro for x in self._batched.get(id(n), ())):
             return
-        ends = []
+        groups = {}                                  # id(Runouts) -> (Runouts, [(end node, reach)])
 
-        def reach(m, Rm):
+        def reach(m, ro, Rm, deeper):
             if m.kind == "end":
-                ends.append((m, Rm))
+                groups.setdefault(id(ro), (ro, []))[1].append((m, Rm))
                 return
             if m.kind == "deal":
+                if not deeper or not self.is_final(m.child) or self.pre:
+                    return
+                d = ro.next(m.m)
+                if len(d.cuts) != 2:
+                    return
+                child, sl = next(d.chunks())
+                self._batched.setdefault(id(m.child), []).append(child)
+                reach(m.child, child, Rm[d.parent[sl]] * child.live[:, None, :], False)
                 return
             sig = strategy_rows(self.g.strat[m.id], ro.dealt)
             for a, c in enumerate(m.kids):
                 Ra = Rm.copy()
                 Ra[:, m.player] *= sig[:, a]
-                reach(c, Ra)
-        reach(n, R)
-        hero = self.hero[None] & ro.live[:, None, :]
+                reach(c, ro, Ra, deeper)
+        reach(n, ro, R, multi)
         if self.g.k > 4:
             from . import deals
-            if deals.fits(ro, R, hero):
-                vals = deals.street(ro, [x[1] for x in ends], [x[0].pay for x in ends], [hero] * len(ends))
-                for (m, _), v in zip(ends, vals):
-                    self.done[id(m)] = v
+            for ro2, ends in groups.values():
+                hero = self.hero[None] & ro2.live[:, None, :]
+                Rs = [x[1] for x in ends]
+                if deals.fits(ro2, np.maximum.reduce(Rs), hero):
+                    vals = deals.street(ro2, Rs, [x[0].pay for x in ends], [hero] * len(ends))
+                    for (m, _), v in zip(ends, vals):
+                        self.done[id(m)] = v
             return
+        ends = groups.get(id(ro), (ro, []))[1]
+        hero = self.hero[None] & ro.live[:, None, :]
         from .four import values4
         step = max(1, STREET_BUDGET // max(1, R.nbytes))
         for lo in range(0, len(ends), step):
