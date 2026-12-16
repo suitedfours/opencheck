@@ -12,6 +12,8 @@ four.py's in float64, with three changes in the order of work that don't change 
   Thread j owns card j's entries of everything an added hand changes, so hands that share a card don't collide.
 - The two Gauss-Legendre points are one sweep: weights go in at s1, heroes read, s2 - s1 more, heroes read, then
   the rest (1/2 and 1/2 with one opponent thresholded).
+A problem can also ask for its hero's sum once every hand is in, with no threshold: walk4 takes W_p at the decision
+node right above a showdown that way instead of from a problem of its own.
 """
 import numpy as np
 
@@ -40,9 +42,10 @@ struct Vec { double ra[MAXC], rb[MAXC], rc[MAXC], rab[MAXC], rac[MAXC], rbc[MAXC
 extern "C" __global__ void sweep4(
     const int nprob, const int H, const int C, const int L1,
     const int *__restrict__ pi,           // [nprob, 6]: row, hero p, o0, o1, o2, nt
-    const long long *__restrict__ poff,   // [nprob, 2]: offset of the [4, H] reaches, offset of the hero's [H] out
+    const long long *__restrict__ poff,   // [nprob, 3]: offset of the [4, H] reaches, of the hero's [H] out, and of
+                                          // an [H] in out2 that gets the hero's sum with every hand in (-1: none)
     const double *__restrict__ plam,      // [nprob]: chips per unit of the disjoint sum
-    const double *__restrict__ R, double *__restrict__ out,
+    const double *__restrict__ R, double *__restrict__ out, double *__restrict__ out2,
     const unsigned char *__restrict__ hpq,  // [rows, H, 2]: the hand's cards as indices among the row's C live cards
     const short *__restrict__ order,      // [rows, H]: live hands, weakest first
     const short *__restrict__ bounds,     // [rows, L1]: first position of each level; nlive after the last
@@ -65,8 +68,9 @@ extern "C" __global__ void sweep4(
   const int row = pi[6 * k], p = pi[6 * k + 1], nt = pi[6 * k + 5];
   const int opp[3] = {pi[6 * k + 2], pi[6 * k + 3], pi[6 * k + 4]};
   const double *W[3];
-  for (int x = 0; x < 3; x++) W[x] = R + poff[2 * k] + (long long)opp[x] * H;
-  double *o = out + poff[2 * k + 1];
+  for (int x = 0; x < 3; x++) W[x] = R + poff[3 * k] + (long long)opp[x] * H;
+  double *o = out + poff[3 * k + 1];
+  const long long woff = poff[3 * k + 2];
   const double lam = plam[k];
   const unsigned char *pq = hpq + (long long)row * H * 2;
   const short *ord = order + (long long)row * H;
@@ -74,14 +78,23 @@ extern "C" __global__ void sweep4(
   const int nl = nlev[row], nlive = bnd[nl];
   const unsigned char *hm = hero + p * H;
   double *M[3] = {A, B, Cm};
+  double *sw = (double *)(((size_t)(cq + CHUNK) + 63) & ~(size_t)63);   // [3][H] thresholded weights
+  short *sord = (short *)(sw + 3 * H);                 // [H] live hands, weakest first
+  unsigned char *spq = (unsigned char *)(sord + H);    // [2H] hand cards
+  unsigned char *shm = spq + 2 * H;                    // [H] hero hands
+  for (int h = tid; h < H; h += NT) {
+    spq[2 * h] = pq[2 * h]; spq[2 * h + 1] = pq[2 * h + 1]; shm[h] = hm[h];
+    for (int x = 0; x < nt; x++) sw[x * H + h] = W[x][h];
+  }
+  for (int i = tid; i < nlive; i += NT) sord[i] = ord[i];
 
   // ---- the players that count as they are go in at full weight; the thresholded ones start empty ----
   for (int i = tid; i < 3 * PP + 2 * CC; i += NT) sm[i] = 0.0;
   __syncthreads();
   for (int x = nt; x < 3; x++)
     for (int i = tid; i < nlive; i += NT) {
-      int h = ord[i];
-      int a = pq[2 * h], b = pq[2 * h + 1];
+      int h = sord[i];
+      int a = spq[2 * h], b = spq[2 * h + 1];
       double w = W[x][h];
       M[x][SI(a, b)] = w;
     }
@@ -135,12 +148,15 @@ extern "C" __global__ void sweep4(
 
   // ---- hero reads: LPH lanes per hero hand (32 / LPH heroes per warp), each lane a share of the cards ----
   const int G = 32 / LPH, grp = lane / LPH, gl = lane % LPH;
-  auto read = [&](int lo, int hi, double coef) {
+  auto read = [&](int lo, int hi, double coef, double *o) {
+#ifdef NOREAD
+    return;
+#endif
     for (int i0 = lo + warp * G; i0 < hi; i0 += nwarp * G) {
       const int i = i0 + grp;
-      const int h = ord[i < hi ? i : lo];
-      const bool ok = i < hi && hm[h];
-      int e1 = pq[2 * h], e2 = pq[2 * h + 1];
+      const int h = sord[i < hi ? i : lo];
+      const bool ok = i < hi && shm[h];
+      int e1 = spq[2 * h], e2 = spq[2 * h + 1];
       double Auv = S(A, e1, e2), Buv = S(B, e1, e2), Cuv = S(Cm, e1, e2);
       double rc1 = v->rc[e1], rc2 = v->rc[e2], rb1 = v->rb[e1], rb2 = v->rb[e2];
       double sa = 0, sb = 0, sc = 0, sab = 0, sac = 0, sbc = 0, sabc = 0, dab = 0, dac = 0, dbc = 0, d3 = 0;
@@ -183,7 +199,7 @@ extern "C" __global__ void sweep4(
   };
 
   if (nt == 0) {
-    read(0, nlive, lam);
+    read(0, nlive, lam, o);
     return;
   }
 
@@ -198,9 +214,9 @@ extern "C" __global__ void sweep4(
       for (int c0 = lo; c0 < hi; c0 += CHUNK) {
         const int n = min(CHUNK, hi - c0);
         if (tid < n) {
-          int h = ord[c0 + tid];
-          cp[tid] = pq[2 * h]; cq[tid] = pq[2 * h + 1];
-          for (int x = 0; x < nt; x++) cw[x * CHUNK + tid] = f * W[x][h];
+          int h = sord[c0 + tid];
+          cp[tid] = spq[2 * h]; cq[tid] = spq[2 * h + 1];
+          for (int x = 0; x < nt; x++) cw[x * CHUNK + tid] = f * sw[x * H + h];
         }
         __syncthreads();
         // A: thread j < C updates column j of AC's rows p, q and t[j]; the last thread the per-hand entries
@@ -305,12 +321,14 @@ extern "C" __global__ void sweep4(
         }
       }
       if (pass < npass - 1) {
-        read(lo, hi, lam * gw);
+        read(lo, hi, lam * gw, o);
         __syncthreads();
       }
     }
   }
+  if (woff >= 0) read(0, nlive, 1.0, out2 + woff);     // every hand is in: the sum with no threshold
 }
+
 '''
 
 _K = {}
@@ -338,8 +356,8 @@ def report():
     return out
 
 
-def _smem(C):
-    return 8 * (3 * (C * (C - 1) // 2) + 2 * C * C + 11 * 52 + 4 * 64 + 2) + 4 * 2 * 64
+def _smem(C, H):
+    return 8 * (3 * (C * (C - 1) // 2) + 2 * C * C + 11 * 52 + 4 * 64 + 2) + 4 * 2 * 64 + 64 + 29 * H
 
 
 def _kernel(C):
@@ -347,25 +365,28 @@ def _kernel(C):
     if "k" not in _K:
         import os
         lph = os.environ.get("OPENCHECK_LPH", "8")
-        k = cupy.RawModule(code=_SRC, options=("-std=c++17", f"-DLPH={lph}")).get_function("sweep4")
-        k.max_dynamic_shared_size_bytes = _smem(52)         # enough for any board
+        extra = tuple(os.environ.get("OPENCHECK_KFLAGS", "").split())          # profiling switches
+        k = cupy.RawModule(code=_SRC, options=("-std=c++17", f"-DLPH={lph}") + extra).get_function("sweep4")
+        k.max_dynamic_shared_size_bytes = cupy.cuda.runtime.getDeviceProperties(0)["sharedMemPerBlockOptin"]
         _K["k"] = k
-    return _K["k"], _smem(C)
+    return _K["k"]
 
 
 class Rows:
     """one Runouts' boards, as the kernel reads them: each hand's cards among the row's live cards, the live hands in
     strength order, and where each strength level starts"""
 
-    def __init__(self, ro, levels=True):
-        import cupy
+    def __init__(self, ro, levels=True, gpu=True):
+        if gpu:
+            import cupy
         N, H = len(ro), ro.hl.n
         hc = ro.hc
         self.C = C = 52 - ro.ncards
         local = np.cumsum(~ro.on, axis=1) - 1                  # [N, 52]: card -> index among the live cards
         pq = np.stack([local[np.arange(N)[:, None], hc[None, :, 0]], local[np.arange(N)[:, None], hc[None, :, 1]]], 2)
         pq = np.where(ro.live[..., None], pq, 255).astype(np.uint8)
-        self.hpq = cupy.asarray(pq)
+        self.host = {"hpq": pq}
+        self.hpq = cupy.asarray(pq) if gpu else None
         if levels:
             s = ro.strength()
         else:
@@ -384,9 +405,11 @@ class Rows:
             st = np.flatnonzero(new[r])
             bounds[r, :len(st)] = st
             bounds[r, len(st):] = nlive[r]
-        self.order = cupy.asarray(order.astype(np.int16))
-        self.bounds = cupy.asarray(bounds)
-        self.nlev = cupy.asarray(nl.astype(np.int16))
+        self.host.update(order=order.astype(np.int16), bounds=bounds, nlev=nl.astype(np.int16))
+        if gpu:
+            self.order = cupy.asarray(self.host["order"])
+            self.bounds = cupy.asarray(bounds)
+            self.nlev = cupy.asarray(self.host["nlev"])
 
 
 def rows(ro, levels=True):
@@ -414,14 +437,11 @@ def _problems(pay, p):
     return out
 
 
-def launch(ro, R, out, probs, hero_r0, players_out):
-    """probs: [(node i, hero p, opponents (3, thresholded first), nt, chips)]. Reaches at node i on row r are
-    R[i, r] ([4, H]); the hero's values are added to out[i, r, p] (players_out) or out[i, r] (hero hands only)."""
-    import cupy
-    if not probs:
-        return
+def plan(ro, probs, players_out, ends_w=None):
+    """the kernel's problem arrays (host): pi [n, 6] (row, hero, opponents, nt), poff [n, 2], lam [n], one problem
+    per (probs entry, row). probs: [(node i, hero p, opponents (3, thresholded first), nt, chips)]. Reaches at node i
+    on row r are R[i, r] ([4, H]); the hero's values are added to out[i, r, p] (players_out) or out[i, r]."""
     N, H = len(ro), ro.hl.n
-    rw = rows(ro, levels=any(pr[3] > 0 for pr in probs))
     P = np.array([(i, p, *opp, nt) for i, p, opp, nt, _ in probs], np.int64)
     lam = np.array([pr[4] for pr in probs], np.float64)
     n = len(P)
@@ -432,11 +452,24 @@ def launch(ro, R, out, probs, hero_r0, players_out):
     node = P[:, 0][:, None]
     roff = (node * N + rr) * 4 * H
     ooff = (node * N + rr) * 4 * H + P[:, 1][:, None] * H if players_out else (node * N + rr) * H
-    poff = np.stack([roff, ooff], 2).astype(np.int64)
-    k, smem = _kernel(rw.C)
+    woff = np.full((n, N), -1, np.int64)
+    if ends_w:                                         # {problem index: decision node} -> W at that node, row r
+        for j, node in ends_w.items():
+            woff[j] = (node * N + np.arange(N)) * H
+    poff = np.stack([roff, ooff, woff], 2).astype(np.int64)
+    return pi.reshape(n * N, 6), poff.reshape(n * N, 3), np.repeat(lam, N)
+
+
+def launch(ro, R, out, probs, hero_r0, players_out, out2=None, ends_w=None):
+    """run the problems probs (see plan) on the GPU, adding into out (and the full sums of ends_w's into out2)"""
+    import cupy
+    if not probs:
+        return
+    H = ro.hl.n
+    rw = rows(ro, levels=any(pr[3] > 0 for pr in probs))
+    pi, poff, lam = plan(ro, probs, players_out, ends_w)
+    k, smem = _kernel(rw.C), _smem(rw.C, H)
     hero = cupy.asarray(np.ascontiguousarray(hero_r0, dtype=np.uint8))
-    lam = np.repeat(lam, N)
-    pi, poff = pi.reshape(n * N, 6), poff.reshape(n * N, 2)
     for nt in range(4):                                  # one launch per kind of problem: blocks of similar length
         sel = np.flatnonzero(pi[:, 5] == nt)
         if not len(sel):
@@ -444,22 +477,28 @@ def launch(ro, R, out, probs, hero_r0, players_out):
         t0 = _event()
         k((len(sel),), (256,), (np.int32(len(sel)), np.int32(H), np.int32(rw.C), np.int32(rw.L1),
                                 cupy.asarray(pi[sel].reshape(-1)), cupy.asarray(poff[sel].reshape(-1)),
-                                cupy.asarray(lam[sel]), R, out, rw.hpq, rw.order, rw.bounds, rw.nlev, hero,
+                                cupy.asarray(lam[sel]), R, out, out if out2 is None else out2, rw.hpq, rw.order, rw.bounds, rw.nlev, hero,
                                 np.float64(G2[0][1]), np.float64(G2[1][1])),
           shared_mem=smem)
         if t0 is not None:
             TIMES.append((nt, len(sel), t0, _event()))
 
 
-def ends(ro, R, EV, ends, hero_r0):
-    """EV[i] += each active player's winnings at terminal i (pay.contrib is ignored), for [(i, Payout)]"""
-    probs = []
+def ends(ro, R, EV, ends, hero_r0, Wn=None, wat=None):
+    """EV[i] += each active player's winnings at terminal i (pay.contrib is ignored), for [(i, Payout)]. wat:
+    {(terminal i, player p): decision node n}: Wn[n] = W_p(n) is read off p's sweep at i once every hand is in"""
+    probs, ends_w = [], {}
     for i, pay in ends:
         free = type(pay)(pay.active, np.zeros(4), pay.pots)
         for p in range(4):
-            if pay.active[p]:
-                probs += [(int(i), p, opp, nt, lam) for opp, nt, lam in _problems(free, p)]
-    launch(ro, R, EV, probs, hero_r0, True)
+            if not pay.active[p]:
+                continue
+            mine = [(int(i), p, opp, nt, lam) for opp, nt, lam in _problems(free, p)]
+            if wat and (int(i), p) in wat:
+                j = next(j for j, pr in enumerate(mine) if pr[3] > 0)
+                ends_w[len(probs) + j] = wat[int(i), p]
+            probs += mine
+    launch(ro, R, EV, probs, hero_r0, True, Wn, ends_w)
 
 
 def weights(ro, R, Wn, charged, hero_r0):
