@@ -1,56 +1,209 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://github.com/suitedfours/opencheck/blob/main/opencheck/schema/opencheck-1.json",
-  "title": "opencheck/1",
-  "type": "object",
-  "required": ["format", "game", "tree"],
-  "properties": {
-    "format": {"const": "opencheck/1"},
-    "name": {"type": "string"},
-    "game": {
-      "type": "object",
-      "required": ["players", "board", "pot", "ranges"],
-      "properties": {
-        "players": {"type": "integer", "minimum": 2, "maximum": 6},
-        "board": {"type": ["string", "array"], "items": {"type": "string"}},
-        "pot": {"type": "number", "exclusiveMinimum": 0},
-        "contrib": {"type": "array", "items": {"type": "number", "minimum": 0}},
-        "dead": {"type": "number", "minimum": 0},
-        "stack": {"type": "number", "minimum": 0},
-        "stacks": {"type": "array", "items": {"type": "number", "minimum": 0}},
-        "bb": {"type": "number", "exclusiveMinimum": 0},
-        "ranges": {"type": "array", "items": {"$ref": "#/definitions/range"}}
-      }
-    },
-    "hands": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1325}},
-    "tree": {"$ref": "#/definitions/node"},
-    "strategy": {"type": "object", "additionalProperties": {"type": "array"}},
-    "strategy_file": {"type": "string"},
-    "strategy_shards": {"type": "string"},
-    "solver": {"type": "object"}
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "$id": "https://github.com/suitedfours/opencheck/blob/main/opencheck/schema/opencheck-1.json",
+ "title": "opencheck/1",
+ "type": "object",
+ "required": [
+  "format",
+  "game",
+  "tree"
+ ],
+ "properties": {
+  "format": {
+   "const": "opencheck/1"
   },
-  "definitions": {
-    "range": {
-      "oneOf": [
-        {"type": "string"},
-        {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
-        {"type": "array", "minItems": 1326, "maxItems": 1326, "items": {"type": "number", "minimum": 0}}
-      ]
+  "name": {
+   "type": "string"
+  },
+  "game": {
+   "type": "object",
+   "required": [
+    "players",
+    "board",
+    "pot",
+    "ranges"
+   ],
+   "properties": {
+    "players": {
+     "type": "integer",
+     "minimum": 2,
+     "maximum": 6
     },
-    "node": {
-      "oneOf": [
-        {
-          "type": "object",
-          "required": ["player", "actions", "children"],
-          "properties": {
-            "player": {"type": "integer", "minimum": 0, "maximum": 5},
-            "actions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
-            "children": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/node"}}
-          }
-        },
-        {"type": "object", "required": ["deal"], "properties": {"deal": {"$ref": "#/definitions/node"}}},
-        {"type": "object", "required": ["end"], "properties": {"end": {"const": true}}}
-      ]
+    "board": {
+     "type": [
+      "string",
+      "array"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "pot": {
+     "type": "number",
+     "exclusiveMinimum": 0
+    },
+    "contrib": {
+     "type": "array",
+     "items": {
+      "type": "number",
+      "minimum": 0
+     }
+    },
+    "dead": {
+     "type": "number",
+     "minimum": 0
+    },
+    "stack": {
+     "type": "number",
+     "minimum": 0
+    },
+    "stacks": {
+     "type": "array",
+     "items": {
+      "type": "number",
+      "minimum": 0
+     }
+    },
+    "bb": {
+     "type": "number",
+     "exclusiveMinimum": 0
+    },
+    "ranges": {
+     "type": "array",
+     "items": {
+      "$ref": "#/definitions/range"
+     }
+    },
+    "icm": {
+     "type": "object",
+     "required": [
+      "payouts"
+     ],
+     "properties": {
+      "payouts": {
+       "type": "array",
+       "minItems": 1,
+       "items": {
+        "type": "number",
+        "minimum": 0
+       }
+      },
+      "others": {
+       "type": "array",
+       "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+       }
+      }
+     }
     }
+   }
+  },
+  "hands": {
+   "type": "array",
+   "items": {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 1325
+   }
+  },
+  "tree": {
+   "$ref": "#/definitions/node"
+  },
+  "strategy": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "array"
+   }
+  },
+  "strategy_file": {
+   "type": "string"
+  },
+  "strategy_shards": {
+   "type": "string"
+  },
+  "solver": {
+   "type": "object"
   }
+ },
+ "definitions": {
+  "range": {
+   "oneOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "object",
+     "additionalProperties": {
+      "type": "number",
+      "minimum": 0
+     }
+    },
+    {
+     "type": "array",
+     "minItems": 1326,
+     "maxItems": 1326,
+     "items": {
+      "type": "number",
+      "minimum": 0
+     }
+    }
+   ]
+  },
+  "node": {
+   "oneOf": [
+    {
+     "type": "object",
+     "required": [
+      "player",
+      "actions",
+      "children"
+     ],
+     "properties": {
+      "player": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 5
+      },
+      "actions": {
+       "type": "array",
+       "minItems": 1,
+       "items": {
+        "type": "string"
+       }
+      },
+      "children": {
+       "type": "array",
+       "minItems": 1,
+       "items": {
+        "$ref": "#/definitions/node"
+       }
+      }
+     }
+    },
+    {
+     "type": "object",
+     "required": [
+      "deal"
+     ],
+     "properties": {
+      "deal": {
+       "$ref": "#/definitions/node"
+      }
+     }
+    },
+    {
+     "type": "object",
+     "required": [
+      "end"
+     ],
+     "properties": {
+      "end": {
+       "const": true
+      }
+     }
+    }
+   ]
+  }
+ }
 }

@@ -89,6 +89,18 @@ class Spot:
         st = g["stacks"] if "stacks" in g else [g["stack"]] * k
         self.stack = [Fraction(x) for x in st]
         self.ranges = ranges_of(doc)
+        # tournament payoffs: every result is worth lam * (prize equity after - at the start), written out here from
+        # the definition (every finishing order of the players with chips, its Malmuth-Harville probability)
+        ic = g.get("icm")
+        self.icm = None
+        if ic is not None:
+            self.start0 = [self.stack[q] + self.c0[q] for q in range(k)]
+            self.others = [Fraction(x) for x in ic.get("others", [])]
+            self.payouts = [Fraction(x) for x in ic["payouts"]]
+            n = k + len(self.others)
+            self.lam = (sum(self.start0) + sum(self.others) + self.dead) / sum(self.payouts[:n])
+            e0 = self.equity(tuple(self.start0))
+            self.icm = [self.lam * e0[q] for q in range(k)]
         self.col = {h: i for i, h in enumerate(hand_cols)}
         self.arrays = arrays
         self.tree = doc["tree"]
@@ -115,7 +127,39 @@ class Spot:
         tot = sum(raw)
         return [x / tot for x in raw] if tot else [Fraction(1, len(raw))] * len(raw)
 
+    @lru_cache(maxsize=None)
+    def equity(self, ends):
+        """prize equity of each spot player when they hold `ends` chips and the others keep theirs"""
+        st = list(ends) + self.others
+        first = list(self.start0) + self.others
+        n = len(st)
+        pay = self.payouts + [Fraction(0)] * n
+        alive = [i for i in range(n) if st[i] > 0]
+        out = [Fraction(0)] * n
+        for order in itertools.permutations(alive):
+            pr, left = Fraction(1), sum(st[i] for i in alive)
+            for i in order:
+                pr *= st[i] / left
+                left -= st[i]
+            for place, i in enumerate(order):
+                out[i] += pr * pay[place]
+        busted = [i for i in range(n) if st[i] <= 0]
+        place = len(alive)
+        for start in sorted({first[i] for i in busted}, reverse=True):
+            tie = [i for i in busted if first[i] == start]
+            for i in tie:
+                out[i] = sum(pay[place:place + len(tie)]) / len(tie)
+            place += len(tie)
+        return out
+
     def payoff(self, put, folded, seats, board):
+        net = self.chips(put, folded, seats, board)
+        if self.icm is None:
+            return net
+        e = self.equity(tuple(self.start0[q] + net[q] for q in range(self.k)))
+        return [self.lam * e[q] - self.icm[q] for q in range(self.k)]
+
+    def chips(self, put, folded, seats, board):
         """net chips for every player: pots built level by level from what each player put in"""
         k = self.k
         live = [q for q in range(k) if not folded[q]]

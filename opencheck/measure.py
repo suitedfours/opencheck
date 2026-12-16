@@ -44,7 +44,8 @@ def measure(game, best_response=False, jobs=1, progress=False):
     gain = BR - EV
     ev_err = rounding_bound(g, totals, Z)
     err = 2 * ev_err                                     # a gain is the difference of two values
-    if abs(EV.sum() - g.dead) > ev_err.sum():
+    # chips are zero-sum, prize equity across the spot's players isn't (the others' equity moves too)
+    if g.icm is None and abs(EV.sum() - g.dead) > ev_err.sum():
         raise NumericError(f"EVs sum to {EV.sum():.17g}, not the dead money {g.dead:g}, beyond the rounding bound")
     pct = lambda x: np.asarray(x) / g.pot * 100
 
@@ -78,6 +79,15 @@ def measure(game, best_response=False, jobs=1, progress=False):
              worst_nodes=[dict(node=n.id, player=n.player, path=n.path, gain_chips=float(loss[n.id]),
                                gain_pct_pot=float(pct(loss[n.id]))) for n in worst],
              hand_gain=hands)
+    if g.icm is None:
+        r["payoffs"] = {"kind": "chips"}
+    else:
+        t = g.icm
+        r["payoffs"] = {"kind": "icm", "payouts": t.payouts, "others": t.others, "start": t.start,
+                        "chips_per_prize": t.lam, "ev_prize": t.to_prize(EV.tolist()),
+                        "gain_prize": (gain / t.lam).tolist(),
+                        "note": "ev, gains and % pot are prize equity times chips_per_prize, less the start's"}
+        r["zero_sum_check"] = None
     if best_response:
         r["_best"] = best_arrays(g, w.best)
     return r
@@ -95,12 +105,18 @@ def rounding_bound(g, totals, Z):
     # total, sum over the hero's cards and the hand itself (8), 8 for the neighbours' own A B and 6 for the
     # neighbour slots, doubled for the differences inside the class tables
     terms = 4 if k == 2 else 64 if k == 3 else 6 + 2 * f + f * f
+    scale = g.pot_max
+    if g.icm is not None:
+        # every payoff is at most the largest |ICM value| (chip units); 2k + 1 strength slots per explicit deal, each
+        # an inclusion-exclusion over the f + 2 enumerated cards and their pairs
+        scale = max([g.pot_max] + [abs(x) for _, u in g.icm._memo.values() for x in u])
+        terms = 3 * 4 if k == 2 else (2 * k + 1) * (2 + 2 * (k - 1) + (2 * (k - 1)) ** 2)
     support = sorted((g.r0 > 0).sum(1))
     tuples = int(np.prod(support[-(k - 3):])) if k > 3 else 0
     longest = max((path_ops(g.root)), 1)
     n = 2 * H + 52 * g.ndeal + longest + tuples + 64
     gamma = n * U / (1 - n * U)
-    return np.array([gamma * terms * g.pot_max * float(np.prod(totals)) / Z] * k)
+    return np.array([gamma * terms * scale * float(np.prod(totals)) / Z] * k)
 
 
 def path_ops(n):

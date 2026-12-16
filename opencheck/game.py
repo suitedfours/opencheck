@@ -82,6 +82,14 @@ class Game:
         if len(self.stacks) != k:
             raise FormatError("stacks: one per player")
         self.bb = _num(g.get("bb", 1.0))
+        self.icm = None
+        if "icm" in g:                      # tournament payoffs (icm.py): every result is worth its prize equity
+            from .icm import ICM, ICMError
+            try:
+                self.icm = ICM(self.stacks + self.contrib0, [_num(x) for x in g["icm"].get("others", [])],
+                               [_num(x) for x in g["icm"]["payouts"]], self.dead)
+            except ICMError as e:
+                raise FormatError(str(e))
         if len(g["ranges"]) != k:
             raise FormatError("one range per player")
         try:

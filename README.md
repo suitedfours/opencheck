@@ -77,6 +77,7 @@ for t in tests/test_*.py; do python3 $t; done
 - Spots that start preflop or at the beginning of the flop, turn or river.
 - Dead money, like blinds from players who folded. No rake.
 - Side pots: players who are all-in for different amounts.
+- Tournament payoffs (ICM), with up to 12 players at the table. See `icm` below.
 - With 3 or more players, it lists hand combinations explicitly and refuses a spot that needs more than 30
   million at one showdown. Wide 6-way ranges hit this limit.
 
@@ -151,6 +152,16 @@ One JSON document:
   after it, `[52, actions, hands]` a street later). float32 or float64. A card with no file is read from one a
   suit swap maps it to, the way solvers store one card per suit class. Files are read as the walk reaches them,
   so `--jobs` workers each hold one card's strategies.
+- **icm** (optional): `{"payouts": [50, 30, 20], "others": [41.5, 12]}` makes it a tournament spot. Payouts
+  are the prizes for 1st, 2nd and so on. Others are the chips of everyone at the table who isn't in this spot.
+  When a hand ends, each player's chips become their expected prize: 1st place goes to each player with
+  probability equal to their share of the chips, 2nd place the same way among the rest, and so on
+  (Malmuth-Harville). A player left with no chips finishes below everyone who still has some. If two players go
+  broke in the same hand, the one who started it with more chips finishes higher, and equal starts split those
+  places. Results stay in chips at the table's average price: a result is worth (chips at the table / prizes)
+  times the change in the player's expected prize. With a single prize that is exactly the chips won, so gains
+  and % of pot mean what they do in a cash game. The output also gives each player's EV and gain in prize money.
+  `tests/test_icm.py` checks this against `tests/brute.py`, which lists every finishing order in exact fractions.
 - **solver** (optional): the solver's own numbers (`claimed_gain_pct_pot` per player, `claimed_mean_pct_pot` or
   `claimed_br`), printed next to the checker's.
 
