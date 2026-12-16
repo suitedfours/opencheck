@@ -48,6 +48,8 @@ def run(path, args):
     g, doc = load(path, args.adapter)
     r = g.check(best_response=bool(args.best_response), jobs=args.jobs, progress=not args.quiet)
     best = r.pop("_best", None)
+    if args.exact and g.icm is not None:
+        raise SystemExit("--exact doesn't take ICM payoffs (tests/brute.py checks them in exact rationals)")
     if args.exact:
         EV, BR = exact(g)
         r["exact_gain_chips"] = [float(b - e) for e, b in zip(EV, BR)]
@@ -80,8 +82,16 @@ def show(g, doc, r):
         if claimed:
             line += f" {claimed[p]:>10.5f} {r['gain_pct_pot'][p] - claimed[p]:>+9.2e}"
         print(line)
-    print(f"  max {r['max_pct_pot']:.5f}% of pot, mean {r['mean_pct_pot']:.5f}%; EVs sum to {r['zero_sum_check']:.3g} "
-          f"(dead money {g.dead:g}); strategy rows off by up to {r['strategy_sum_dev']:.1e} before normalizing")
+    if g.icm is None:
+        print(f"  max {r['max_pct_pot']:.5f}% of pot, mean {r['mean_pct_pot']:.5f}%; EVs sum to {r['zero_sum_check']:.3g} "
+              f"(dead money {g.dead:g}); strategy rows off by up to {r['strategy_sum_dev']:.1e} before normalizing")
+    else:
+        pz = r["payoffs"]
+        print(f"  max {r['max_pct_pot']:.5f}% of pot, mean {r['mean_pct_pot']:.5f}%; ICM payoffs (payouts "
+              f"{', '.join('%g' % x for x in pz['payouts'])}; others {', '.join('%g' % x for x in pz['others']) or 'none'}), "
+              f"chips per prize unit {pz['chips_per_prize']:.6g}; prize EV "
+              f"{', '.join('%.6f' % x for x in pz['ev_prize'])}, prize gain {', '.join('%.3g' % x for x in pz['gain_prize'])}; "
+              f"strategy rows off by up to {r['strategy_sum_dev']:.1e} before normalizing")
     streets = [s for s in ("preflop", "flop", "turn", "river") if any(s in d for d in r["by_street"])]
     if len(streets) > 1:
         print("  % pot by street  " + "".join(f"{s:>10}" for s in streets))

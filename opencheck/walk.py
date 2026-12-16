@@ -69,7 +69,7 @@ class Walk:
     def _street(self, n, ro, R):
         """4 players: when no card is dealt under n, work out every terminal's values in one batch (the reach at a
         terminal doesn't depend on values) and keep them for the walk"""
-        if self.g.k != 4 or n.kind != "dec" or not self.is_final(n):
+        if self.g.k != 4 or self.g.icm is not None or n.kind != "dec" or not self.is_final(n):
             return
         ends = []
 
@@ -144,7 +144,10 @@ class Walk:
         k = self.g.k
         if n.kind == "end":
             v = self.done.pop(id(n), None)
-            if v is None:
+            if v is None and self.g.icm is not None:
+                from . import icm
+                v = icm.values(ro, R, self.hero[None] & ro.live[:, None, :], n.pay, self.g.icm)
+            elif v is None:
                 v = values(ro, R, self.hero[None] & ro.live[:, None, :], n.pay)
             return v, v
         if n.kind == "deal":
