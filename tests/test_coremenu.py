@@ -3,7 +3,7 @@ from random strategies on a smaller core menu. The full tree's strategies are al
 reading of the rule over the JSON trees with its own chip bookkeeping, and that full document is checked by the
 package and by tests/brute.py.
 
-python3 tests/test_coremenu.py [SPOTS] [SEED]"""
+python3 tests/test_coremenu.py [SPOTS] [SEED] [--gpu]   (--gpu: also the core as strategy shards, on the GPU)"""
 import os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -162,6 +162,26 @@ def run(n=12, seed=4):
         d = max(abs(x - y) for key in ("ev", "br") for x, y in zip(r[key], r2[key])) / pot
         assert d <= 1e-12, (i, d)
         worst_pkg = max(worst_pkg, d)
+        if SHARDS and nboard == 4:                 # the core's strategies as shards: the walk reads and maps them
+            import json, tempfile
+            from opencheck.cards import card_str
+            from opencheck.game import load
+            depth = dict(enumerate(d for d, _ in shapes(core)))
+            with tempfile.TemporaryDirectory() as tmp:
+                os.makedirs(os.path.join(tmp, "s"))
+                np.savez(os.path.join(tmp, "s", "root.npz"), **{f"s{j}": a for j, a in carr.items() if depth[j] == 0})
+                board = Game(doc, arrays=carr).board
+                for c in range(52):
+                    if c not in board:
+                        np.savez(os.path.join(tmp, "s", card_str(c) + ".npz"),
+                                 **{f"s{j}": a[c] for j, a in carr.items() if depth[j] > 0})
+                with open(os.path.join(tmp, "spot.json"), "w") as f:
+                    json.dump(dict(doc, strategy_shards="s"), f)
+                g3, _ = load(os.path.join(tmp, "spot.json"))
+                r3 = g3.check()
+            d3 = max(abs(x - y) for key in ("ev", "br") for x, y in zip(r[key], r3[key])) / pot
+            assert d3 <= 1e-12, (i, "shards", d3)
+            worst_pkg = max(worst_pkg, d3)
         EV, BR = brute.Spot(fdoc, farr, cols).solve()
         e = max(max(abs(float(EV[p]) - r["ev"][p]), abs(float(BR[p]) - r["br"][p])) for p in range(k)) / pot
         assert e <= 1e-12, (i, e)
@@ -170,7 +190,14 @@ def run(n=12, seed=4):
     return done, worst_pkg, worst_brute
 
 
+SHARDS = False
+
+
 if __name__ == "__main__":
+    if "--gpu" in sys.argv:                  # core strategies as shards too, read and mapped by the GPU walk
+        from opencheck.four import use_gpu
+        use_gpu()
+        SHARDS = True
     args = [x for x in sys.argv[1:] if not x.startswith("--")]
     done, wp, wb = run(int(args[0]) if args else 12, int(args[1]) if len(args) > 1 else 4)
     print(f"core menus on {done} random spots (2-3 players, rivers and turns): vs the full layout {wp:.1e} of the pot, "
