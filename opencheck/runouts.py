@@ -16,6 +16,25 @@ from .showdown import Classes, Ranked
 SUIT_PERMS = [np.array([c // 4 * 4 + perm[c % 4] for c in range(52)]) for perm in itertools.permutations(range(4))]
 
 
+def river_strengths(board, hl, xp):
+    """[52, 52, H]: each hand's strength on the flop board plus cards t and r (t != r, both off the board; anything
+    elsewhere), worked out in one pass on the array module xp"""
+    free = [c for c in range(52) if c not in board]
+    tr = np.array([(t, r) for t in free for r in free if t < r])
+    five = np.concatenate([np.broadcast_to(board, (len(tr), 3)), tr], 1)
+    out = np.zeros((52, 52, hl.n), np.int64)
+    step = max(1, 2 ** 22 // hl.n)
+    for lo in range(0, len(tr), step):
+        f = five[lo:lo + step]
+        seven = np.concatenate([np.broadcast_to(hl.hc, (len(f), hl.n, 2)), np.broadcast_to(f[:, None], (len(f), hl.n, 5))], 2)
+        s = strength(xp.asarray(seven), xp)
+        s = s.get() if hasattr(s, "get") else s
+        t, r = tr[lo:lo + step, 0], tr[lo:lo + step, 1]
+        out[t, r] = s
+        out[r, t] = s
+    return out
+
+
 def hand_map(cmap, hands):
     """card map -> index map on the hand list (None if it maps some hand outside the list)"""
     pos = {int(h): i for i, h in enumerate(hands)}
@@ -88,6 +107,7 @@ def _invariant(a, groups, board, cm, hm):
     return True
 
 
+GPU_HANDS = 2 ** 14           # hand strengths of at least this many (board, hand) pairs are worked out on the GPU
 ROW_BUDGET = 2 ** 28          # bytes of per-row showdown tables per chunk of runouts
 TABLES = 12                   # float64 or int64 arrays the heads-up showdown keeps per hand and runout
 
@@ -110,17 +130,26 @@ class Runouts:
         return len(self.dealt)
 
     def strength(self, n=None):
+        pre = getattr(self.hl, "rivers", None)              # every river of a flop, worked out at once (walk4)
+        if self._s is None and pre is not None and pre[0] == tuple(self.board) and self.dealt.shape[1] == 2:
+            self._s = np.where(self.live, pre[1][self.dealt[:, 0], self.dealt[:, 1]], -1)
         if self._s is None:
             N, H = len(self), self.hl.n
             board = np.concatenate([np.broadcast_to(self.board, (N, len(self.board))), self.dealt], 1)
             seven = np.concatenate([np.broadcast_to(self.hc, (N, H, 2)), np.broadcast_to(board[:, None], (N, H, 5))], 2)
-            self._s = np.where(self.live, strength(seven), -1)
+            from .four import xp
+            if xp is not np and N * H >= GPU_HANDS:          # the same integers, worked out on the GPU
+                s = strength(xp.asarray(seven), xp).get()
+            else:
+                s = strength(seven)
+            self._s = np.where(self.live, s, -1)
         return self._s if n is None else self._s[n]
 
-    def ranked(self):
-        if self._ranked is None:
-            self._ranked = Ranked(self.strength(), self.hc)
-        return self._ranked
+    def ranked(self, xp=np):
+        """the heads-up showdown's index arrays, on the array module xp"""
+        if self._ranked is None or self._ranked[0] is not xp:
+            self._ranked = (xp, Ranked(xp.asarray(self.strength()), self.hc, xp))
+        return self._ranked[1]
 
     def levels(self):
         """the 4-player showdown's strength order, by level"""

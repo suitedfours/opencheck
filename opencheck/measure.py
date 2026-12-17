@@ -20,7 +20,7 @@ def measure(game, best_response=False, jobs=1, progress=False):
     g = game
     # an exported best response covers every runout, not one per suit class
     from . import walk4
-    if g.k == 4 and not best_response and g.icm is None and walk4.wanted():
+    if g.k in (2, 3, 4) and not best_response and g.icm is None and walk4.wanted():
         w = walk4.Walk4(g, g.symmetry)
     else:
         w = Walk(g, Symmetry.trivial(g.H) if best_response else g.symmetry, keep_best=best_response)
@@ -75,7 +75,7 @@ def measure(game, best_response=False, jobs=1, progress=False):
     r = dict(players=g.k, Z=Z, ev=EV.tolist(), br=BR.tolist(), gain_chips=gain.tolist(),
              gain_pct_pot=pct(gain).tolist(), gain_bb=(gain / g.bb).tolist(),
              max_pct_pot=float(pct(gain).max()), mean_pct_pot=float(pct(gain).mean()),
-             error_bound_chips=err.tolist(), zero_sum_check=float(EV.sum()), strategy_sum_dev=g.sum_dev,
+             error_bound_chips=err.tolist(), zero_sum_check=float(EV.sum()), strategy_sum_dev=None if g.sums else g.sum_dev,
              decision_nodes=g.ndec, hands=g.H,
              tree=dict(decision_nodes=g.ndec, terminals=g.nend, deals=g.ndeal, hands=g.H,
                        runouts=[max(w.rows[d].values()) for d in sorted(w.rows)], suit_symmetries=len(w.root.sym)),

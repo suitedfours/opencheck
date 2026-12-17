@@ -122,6 +122,9 @@
   "strategy_shards": {
    "type": "string"
   },
+  "strategy_sums": {
+   "type": "boolean"
+  },
   "solver": {
    "type": "object"
   }

@@ -82,6 +82,7 @@ class Game:
         if len(self.stacks) != k:
             raise FormatError("stacks: one per player")
         self.bb = _num(g.get("bb", 1.0))
+        self.sums = bool(doc.get("strategy_sums", False))   # rows are a solver's strategy sums, not normalized
         self.icm = None
         if "icm" in g:                      # tournament payoffs (icm.py): every result is worth its prize equity
             from .icm import ICM, ICMError
