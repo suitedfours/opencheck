@@ -1,5 +1,5 @@
 """ICM payoffs against tests/brute.py (exact rationals, every finishing order written out) on random small spots:
-2 to 4 players, rivers, turns and flops, uneven stacks and side pots, all-ins that bust a player, dead money, the
+2 to 6 players, rivers, turns and flops, uneven stacks and side pots, all-ins that bust a player, dead money, the
 others at the table and the payouts random. Then the equity itself against hand-worked cases, and winner-take-all
 against the chip game.
 
@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import brute
 from test_brute import random_spot
 from opencheck.game import Game
+from opencheck import icm
 from opencheck.icm import finish_equity
 
 
@@ -25,9 +26,18 @@ def equity_cases():
     assert abs(e[1] - 20) < 1e-12 and abs(e[3]) < 1e-12
 
 
-def run(n=36, seed=5):
+def run(n=48, seed=5):
     rng = np.random.default_rng(seed)
-    plan = [(2, 5), (3, 5), (2, 4), (3, 4), (4, 5), (2, 3), (3, 3)]
+    used = {"halves": 0, "side pots": 0, "explicit": 0}
+    halves = icm._halves
+
+    def count(ro, Rs, pays, hero, ic, ins, sets):          # 4+ players: which method summed each terminal
+        v = halves(ro, Rs, pays, hero, ic, ins, sets)
+        used["explicit" if v is None else "halves"] += len(Rs)
+        used["side pots"] += len(Rs) * (v is not None and len(sets) > 1)
+        return v
+    icm._halves = count
+    plan = [(2, 5), (3, 5), (2, 4), (3, 4), (4, 5), (2, 3), (3, 3), (4, 4), (5, 5), (4, 3), (6, 5), (5, 4)]
     worst, done = 0.0, 0
     for i in range(n):
         k, nboard = plan[i % len(plan)]
@@ -52,7 +62,8 @@ def run(n=36, seed=5):
                                                                                 r["ev"][p], float(BR[p]), r["br"][p])
             worst = max(worst, d / pot)
         done += 1
-    return done, worst
+    icm._halves = halves
+    return done, worst, used
 
 
 def winner_take_all(seed=9):
@@ -71,10 +82,11 @@ def winner_take_all(seed=9):
 
 
 if __name__ == "__main__":
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 36
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else 48
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 5
     equity_cases()
     gap = winner_take_all()
-    done, worst = run(n, seed)
+    done, worst, used = run(n, seed)
     print(f"ICM: equity cases ok; winner-take-all gains = chip gains within {gap:.1e}; against the exact-rational "
-          f"brute force: {done} random spots, 2-4 players, flops to rivers; worst {worst:.1e} of the pot")
+          f"brute force: {done} random spots, 2-6 players, flops to rivers; worst {worst:.1e} of the pot; 4+ player "
+          f"terminals: {used['halves']} by halves ({used['side pots']} with side pots), {used['explicit']} enumerated")
