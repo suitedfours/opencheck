@@ -140,7 +140,7 @@ def run(n=12, seed=4):
     done = 0
     for i in range(n):
         k = 2 + i % 2
-        nboard = (5, 4)[(i // 2) % 2]
+        nboard = 3 if SHARDS and i % 3 == 2 else (5, 4)[(i // 2) % 2]      # flops only with shards (no brute force)
         doc0, _, cols = random_spot(rng, k, nboard)
         game = doc0["game"]
         streets = 6 - nboard
@@ -162,7 +162,7 @@ def run(n=12, seed=4):
         d = max(abs(x - y) for key in ("ev", "br") for x, y in zip(r[key], r2[key])) / pot
         assert d <= 1e-12, (i, d)
         worst_pkg = max(worst_pkg, d)
-        if SHARDS and nboard == 4:                 # the core's strategies as shards: the walk reads and maps them
+        if SHARDS and nboard in (3, 4):                 # the core's strategies as shards: the walk reads and maps them
             import json, tempfile
             from opencheck.cards import card_str
             from opencheck.game import load
@@ -182,6 +182,9 @@ def run(n=12, seed=4):
             d3 = max(abs(x - y) for key in ("ev", "br") for x, y in zip(r[key], r3[key])) / pot
             assert d3 <= 1e-12, (i, "shards", d3)
             worst_pkg = max(worst_pkg, d3)
+        if nboard == 3:
+            done += 1
+            continue
         EV, BR = brute.Spot(fdoc, farr, cols).solve()
         e = max(max(abs(float(EV[p]) - r["ev"][p]), abs(float(BR[p]) - r["br"][p])) for p in range(k)) / pot
         assert e <= 1e-12, (i, e)

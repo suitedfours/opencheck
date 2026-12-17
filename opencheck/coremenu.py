@@ -18,6 +18,8 @@ nearest-size-v1:
      The node plays w[a] = sigma_core[map(a)] per hand, then w / sum(w), or every action equally if the sum is 0
      (two actions mapped to one core action each get its weight).
   6. Deals keep a child on-tree or off-tree as its parent; a call that puts a player all-in is a call.
+     Every action of an on-tree core node must have the same action on its full node (the core menu is part of
+     the full menu), else the document is invalid.
   7. Where the paired core line has ended, dealt cards the full line doesn't, or has another player to act (an
      all-in there, not here), the full node has no core node: it and every node below it check, or call when facing
      a bet.
@@ -74,6 +76,11 @@ def _map(full, core, fn, cn, fstart, cstart, on, path):
             raise MenuError(f"{path}: {fn.acts[a]!r} has no core action to stand for it")
         near = min(cand, key=lambda j: (abs(ck[j][1] - size), ck[j][1]))
         out.append((-1 if on else near, near, False))
+    if on:
+        missing = set(range(len(cn.kids))) - {m for m, _, _ in out if m >= 0}
+        if missing:
+            raise MenuError(f"{path}: the core plays {', '.join(repr(cn.acts[j]) for j in sorted(missing))}, which the "
+                            "full menu doesn't have (the core menu must be part of the full menu)")
     return out
 
 
