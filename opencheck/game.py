@@ -144,7 +144,13 @@ class Game:
         self.ndec = self.nend = self.ndeal = 0
         self.pot_max = self.pot
         self.root = self._build(doc["tree"])
+        self.doc_rule = doc.get("off_menu_rule")
         if not strategies:
+            return
+        if "core_tree" in doc:                  # strategies for a core menu's tree, the rest by off_menu_rule
+            from .coremenu import attach
+            attach(self, Game(core_doc(doc), arrays=arrays))
+            self.symmetry = Symmetry.trivial(self.H)
             return
         self._load_strategy(doc, arrays)
         self.symmetry = Symmetry.find(self) if self.ndeal else Symmetry.trivial(self.H)
@@ -341,13 +347,26 @@ class Game:
         return measure(self, best_response, jobs, progress)
 
 
+def core_doc(doc):
+    """the document of a core menu's game: the same game with core_tree as its tree"""
+    out = {key: v for key, v in doc.items() if key not in ("core_tree", "off_menu_rule")}
+    out["tree"] = doc["core_tree"]
+    return out
+
+
 def load(path, adapter="opencheck"):
     from .adapters import get
     doc, arrays = get(adapter).load(path)
     if "strategy_shards" in doc and arrays is None:
         from .shards import attach
-        g = Game(doc, strategies=False)
+        g = Game(core_doc(doc) if "core_tree" in doc else doc, strategies=False)
         attach(g, os.path.join(os.path.dirname(os.path.abspath(path)), doc["strategy_shards"]))
         g.symmetry = Symmetry.trivial(g.H)
+        if "core_tree" in doc:
+            from .coremenu import attach as attach_core
+            full = Game(doc, strategies=False)
+            attach_core(full, g)
+            full.symmetry = Symmetry.trivial(full.H)
+            return full, doc
         return g, doc
     return Game(doc, arrays=arrays), doc
