@@ -84,6 +84,8 @@ class Spot:
         self.k = k = g["players"]
         self.board = tuple(parse_cards(g["board"]))
         self.dead = Fraction(g.get("dead", 0.0))
+        rk = g.get("rake") or {}
+        self.rate, self.cap = Fraction(rk.get("percent", 0.0)) / 100, Fraction(rk.get("cap", 0.0))
         pot = Fraction(g["pot"])
         self.c0 = [Fraction(x) for x in g["contrib"]] if "contrib" in g else [(pot - self.dead) / k] * k
         st = g["stacks"] if "stacks" in g else [g["stack"]] * k
@@ -164,8 +166,15 @@ class Spot:
         k = self.k
         live = [q for q in range(k) if not folded[q]]
         net = [-put[q] for q in range(k)]
+        # pot rake once a flop is out: rate x (all chips in less the uncalled top bet), at most cap (0: none)
+        P = sum(put) + self.dead
+        ins = sorted([(put[q], q) for q in range(k)] + [(self.dead, -1)], reverse=True)
+        U = ins[0][0] - max(ins[1][0], 0) if ins[0][1] in live else Fraction(0)
+        R = self.rate * (P - U) if len(board) >= 3 else Fraction(0)
+        if self.cap > 0:
+            R = min(R, self.cap)
         if len(live) == 1:
-            net[live[0]] += sum(put) + self.dead
+            net[live[0]] += P - R
             return net
         val = {q: best(tuple(sorted(seats[q])) + tuple(board)) for q in live}
         levels = sorted(set(put[q] for q in live))
@@ -174,6 +183,8 @@ class Spot:
             chips = sum(min(x, lv) - min(x, prev) for x in put)
             if i == 0:
                 chips += self.dead
+            if R > 0:
+                chips -= R * (chips - (U if i == len(levels) - 1 else 0)) / (P - U)
             elig = [q for q in live if put[q] >= lv]
             top = max(val[q] for q in elig)
             win = [q for q in elig if val[q] == top]
