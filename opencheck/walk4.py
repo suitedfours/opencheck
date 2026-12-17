@@ -673,14 +673,11 @@ class ShardCache:
                 if w is None:
                     x[row:row + r] = cupy.asarray(np.asarray(arr, np.float64).reshape(r, A, H))
                 at[node] = (A, int(row))
-            if not bool(cupy.isfinite(x).all()) or bool((x < -1e-12).any()):
+            out, bad, d = _normalize(x)
+            if bad:
                 raise ShardError(f"{card_str(src)}.npz: not a finite probability")
-            x = cupy.maximum(x, 0.0)
-            tot = x.sum(1, keepdims=True)
-            pos = tot > 0
-            if bool(pos.any()):
-                dev = max(dev, float(cupy.abs(tot - 1.0)[pos].max()))
-            groups[A] = cupy.where(pos, x / cupy.where(pos, tot, 1.0), 1.0 / A)
+            dev = max(dev, d)
+            groups[A] = out
         return groups, at, dev
 
     def invariant(self, card, stab):
@@ -749,6 +746,45 @@ extern "C" __global__ void copy_floats(const unsigned char *raw, unsigned char *
   for (long long b = threadIdx.x; b < nb; b += blockDim.x) buf[dst + b] = raw[src + b];
 }''', "copy_floats")
     _COPY["k"]((len(seg),), (256,), (raw, buf, cupy.asarray(seg.reshape(-1))))
+
+
+def _normalize(x):
+    """x [rows, A, H] float64 on the GPU -> (rows normalized like walk.strategy_rows, whether any entry isn't finite
+    or is below -1e-12, the largest |row sum - 1| over rows with a positive sum), in one pass"""
+    import cupy
+    if "n" not in _COPY:
+        _COPY["n"] = cupy.RawKernel(r'''
+extern "C" __global__ void normalize(const double *x, double *out, const long long rows, const int A, const int H,
+                                     unsigned long long *flag) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * H) return;
+  const long long r = i / H, h = i - r * H;
+  const double *p = x + r * A * H + h;
+  double *o = out + r * A * H + h;
+  double t = 0.0;
+  bool bad = false;
+  for (int a = 0; a < A; a++) {
+    double v = p[(long long)a * H];
+    if (!isfinite(v) || v < -1e-12) bad = true;
+    t += v > 0.0 ? v : 0.0;
+  }
+  if (bad) atomicOr(flag, 1ull);
+  if (t > 0.0) {
+    for (int a = 0; a < A; a++) { double v = p[(long long)a * H]; o[(long long)a * H] = (v > 0.0 ? v : 0.0) / t; }
+    double d = fabs(t - 1.0);                           // non-negative: its bits order like the number
+    atomicMax(flag + 1, (unsigned long long)__double_as_longlong(d));
+  } else {
+    for (int a = 0; a < A; a++) o[(long long)a * H] = 1.0 / A;
+  }
+}''', "normalize")
+    rows, A, H = x.shape
+    out = cupy.empty_like(x)
+    flag = cupy.zeros(2, np.uint64)
+    n = rows * H
+    if n:
+        _COPY["n"]((-(-n // 256),), (256,), (x, out, np.int64(rows), np.int32(A), np.int32(H), flag))
+    f = flag.get()
+    return out, bool(f[0]), float(np.array([f[1]], np.uint64).view(np.float64)[0])
 
 
 def _flat(cards):
