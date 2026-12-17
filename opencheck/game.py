@@ -30,6 +30,30 @@ def side_pots(total, ins, dead):
     return pots
 
 
+def raked(pots, total, ins, dead, rate, cap):
+    """the pots after pot rake (no flop no drop is the caller's): the house takes rate x (all the chips in less the
+    uncalled ones the top contributor gets back), at most cap (0: no cap); each pot gives up its share of that in
+    proportion to its raked chips (the uncalled chips sit in the last pot and aren't raked)"""
+    if rate <= 0:
+        return pots
+    P = sum(a for _, a in pots)
+    vals = [(float(t), q) for q, t in enumerate(total)] + ([(float(dead), -1)] if dead > 0 else [])
+    vals.sort(key=lambda x: -x[0])
+    top, who = vals[0]
+    second = max(vals[1][0], 0.0) if len(vals) > 1 else 0.0
+    U = top - second if who in ins else 0.0
+    R = rate * (P - U)
+    if cap > 0:
+        R = min(R, cap)
+    if R <= 0 or P - U <= 0:
+        return pots
+    out = []
+    for j, (who_, amt) in enumerate(pots):
+        base = amt - (U if j == len(pots) - 1 else 0.0)
+        out.append((who_, amt - R * base / (P - U)))
+    return out
+
+
 class FormatError(Exception):
     pass
 
@@ -73,6 +97,10 @@ class Game:
         if self.pot <= 0:
             raise FormatError("pot must be more than 0")
         self.dead = _num(g.get("dead", 0.0))
+        rk = g.get("rake") or {}
+        self.rake = (_num(rk.get("percent", 0.0)) / 100.0, _num(rk.get("cap", 0.0)))   # pot rake: rate, cap (0: none)
+        if self.rake[0] < 0 or self.rake[1] < 0 or self.rake[0] >= 1:
+            raise FormatError("game.rake: percent in [0, 100) and cap from 0 up")
         self.contrib0 = np.array([_num(x) for x in g["contrib"]]) if "contrib" in g else np.full(k, (self.pot - self.dead) / k)
         if len(self.contrib0) != k or abs(self.contrib0.sum() + self.dead - self.pot) > EPS * max(1, self.pot):
             raise FormatError("contrib + dead must add up to pot")
@@ -251,7 +279,10 @@ class Game:
         n.kind = "end"
         self.nend += 1
         self.pot_max = max(self.pot_max, sum(s["total"]) + self.dead)
-        n.pay = Payout(np.array(s["active"]), np.array(s["total"]), side_pots(s["total"], ins, self.dead))
+        pots = side_pots(s["total"], ins, self.dead)
+        if self.rake[0] > 0 and s["nboard"] >= 3:                  # no flop, no drop
+            pots = raked(pots, s["total"], ins, self.dead, *self.rake)
+        n.pay = Payout(np.array(s["active"]), np.array(s["total"]), pots)
         return n
 
     # ---- strategies ----

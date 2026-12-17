@@ -49,7 +49,11 @@ def measure(game, best_response=False, jobs=1, progress=False):
     ev_err = rounding_bound(g, totals, Z)
     err = 2 * ev_err                                     # a gain is the difference of two values
     # chips are zero-sum, prize equity across the spot's players isn't (the others' equity moves too)
-    if g.icm is None and abs(EV.sum() - g.dead) > ev_err.sum():
+    # with rake the house keeps some: the EVs sum to the dead money less the expected rake (0 up to the cap per hand)
+    if g.icm is None and g.rake[0] > 0:
+        if EV.sum() - g.dead > ev_err.sum():
+            raise NumericError(f"EVs sum to {EV.sum():.17g}, above the dead money {g.dead:g} under rake")
+    elif g.icm is None and abs(EV.sum() - g.dead) > ev_err.sum():
         raise NumericError(f"EVs sum to {EV.sum():.17g}, not the dead money {g.dead:g}, beyond the rounding bound")
     pct = lambda x: np.asarray(x) / g.pot * 100
 
