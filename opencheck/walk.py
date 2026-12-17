@@ -76,12 +76,14 @@ class Walk:
 
     def _street(self, n, ro, R):
         """4 to 6 players: work out the values of every terminal on this street in one batch (the reach at a terminal
-        doesn't depend on values) and keep them for the walk. 4 players: only when no card is dealt under n.
+        doesn't depend on values) and keep them for the walk. 4 players, and ICM for 4 to 6: only when no card is
+        dealt under n.
         5 and 6 players: also the next street's terminals when that street is the last one and its runouts are one
         piece, so every river under a turn is one batch."""
-        multi = self.g.k > 4 and _deals()
+        icm4 = self.g.icm is not None and self.g.k >= 4
+        multi = self.g.k > 4 and _deals() and not icm4
         kinds = ("dec", "end") if multi else ("dec",)
-        if self.g.icm is not None or not (self.g.k == 4 or multi) or n.kind not in kinds or \
+        if (self.g.icm is not None and not icm4) or not (self.g.k == 4 or multi or icm4) or n.kind not in kinds or \
                 not (multi or self.is_final(n)) or any(x is ro for x in self._batched.get(id(n), ())):
             return
         groups = {}                                  # id(Runouts) -> (Runouts, [(end node, reach)])
@@ -106,6 +108,17 @@ class Walk:
                 Ra[:, m.player] *= sig[:, a]
                 reach(c, ro, Ra, deeper)
         reach(n, ro, R, multi)
+        if icm4:                                     # ICM, 4 to 6 players: the street's terminals share their sorts
+            from . import icm
+            ends = groups.get(id(ro), (ro, []))[1]
+            hero = self.hero[None] & ro.live[:, None, :]
+            step = max(1, STREET_BUDGET // max(1, R.nbytes))
+            for lo in range(0, len(ends), step):
+                part = ends[lo:lo + step]
+                vals = icm.street(ro, [x[1] for x in part], [x[0].pay for x in part], [hero] * len(part), self.g.icm)
+                for (m, _), v in zip(part, vals):
+                    self.done[id(m)] = v
+            return
         if self.g.k > 4:
             from . import deals
             for ro2, ends in groups.values():
