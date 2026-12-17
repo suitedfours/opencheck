@@ -116,7 +116,7 @@ class Walk4(Walk):
         if _xp() is not np and len(game.board) == 3 and game.ndeal and game.k <= 3 and getattr(game.hl, "rivers", None) is None:
             from .runouts import river_strengths              # every river's hand strengths in one pass
             game.hl.rivers = (tuple(game.board), river_strengths(game.board, game.hl, _xp()))
-        if _xp() is not np:
+        if _xp() is not np and len(game.board) == 3:      # the shard cache reads one turn card's file at a time
             first = next((n for n in game.decisions() if n.depth >= 1), None)
             from .shards import Lazy
             if first is not None and isinstance(game.strat[first.id], Lazy):
