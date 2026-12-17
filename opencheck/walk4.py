@@ -121,6 +121,11 @@ class Walk4(Walk):
             from .shards import Lazy
             if first is not None and isinstance(game.strat[first.id], Lazy):
                 self.cache = ShardCache(game, game.strat[first.id].s)
+            core = getattr(game, "core", None)          # a core-menu document: the core's shards, mapped here
+            cfirst = next((n for n in core.decisions() if n.depth >= 1), None) if core is not None else None
+            if cfirst is not None and isinstance(core.strat[cfirst.id], Lazy):
+                self.cache = ShardCache(core, core.strat[cfirst.id].s)
+                self.cnodes = {n.id: n for n in core.decisions()}
 
     def run(self, jobs=1):
         g = self.g
@@ -229,6 +234,8 @@ class Walk4(Walk):
     def _strategies(self, lv, ro):
         """[n, N, A, H]: each node's strategy rows on the rows of ro, normalized, zero past a node's last action"""
         xp = _xp()
+        if self.cache is not None and getattr(self, "cnodes", None) is not None:
+            return self._mapped_rows(lv, ro)
         if self.cache is not None:
             return self.cache.rows(lv, ro)
         A = lv.K.shape[1]
@@ -236,6 +243,38 @@ class Walk4(Walk):
         for j, n in enumerate(lv.nodes):
             out[j, :, :len(n.kids)] = strategy_rows(self.g.strat[n.id], ro.dealt)
         return xp.asarray(out)
+
+    def _mapped_rows(self, lv, ro):
+        """a core-menu document's rows for level lv: the paired core nodes' rows from the GPU shard cache, laid out on
+        the full nodes' actions by coremenu's rule (on the core tree: the core probability, 0 for other actions; off
+        it: the mapped rows normalized); nodes with no core node check, else call"""
+        import types
+        from .coremenu import Mapped
+        xp = _xp()
+        N, H, Am = len(ro), self.g.H, lv.K.shape[1]
+        out = xp.zeros((len(lv.nodes), N, Am, H))
+        maps = [(j, self.g.strat[n.id]) for j, n in enumerate(lv.nodes)]
+        mp = [(j, m) for j, m in maps if isinstance(m, Mapped)]
+        for j, m in maps:
+            if not isinstance(m, Mapped):
+                out[j, :, m.at] = 1.0
+        if not mp:
+            return out
+        cn = [self.cnodes[m.cid] for _, m in mp]
+        Ac = max(len(c.kids) for c in cn)
+        core = self.cache.rows(types.SimpleNamespace(nodes=cn, K=np.zeros((len(cn), Ac))), ro)   # [n, N, Ac, H]
+        amap = np.full((len(mp), Am), -1)
+        for x, (_, m) in enumerate(mp):
+            amap[x, :len(m.amap)] = m.amap
+        on = xp.asarray(np.array([m.on for _, m in mp]))
+        w = core[xp.arange(len(mp))[:, None], :, xp.asarray(np.maximum(amap, 0))]           # [n, Am, N, H]
+        w = xp.moveaxis(w, 1, 2) * xp.asarray(amap >= 0)[:, None, :, None]
+        s = w.sum(2, keepdims=True)
+        nA = xp.asarray(np.array([len(m.amap) for _, m in mp], np.float64))[:, None, None, None]
+        valid = xp.asarray(np.arange(Am)[None] < np.array([len(m.amap) for _, m in mp])[:, None])[:, None, :, None]
+        off = xp.where(s > 0, w / xp.where(s > 0, s, 1.0), valid / nA)
+        out[xp.asarray(np.array([j for j, _ in mp]))] = xp.where(on[:, None, None, None], w, off)
+        return out
 
     def _terminals(self, st, ro, Rn, EV, Wn):
         """EV at the street's terminals (what each player still in wins) and W_p(n) at the decision nodes where the

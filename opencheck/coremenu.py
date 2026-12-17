@@ -134,6 +134,7 @@ def attach(full, core):
     if full.k != core.k or list(full.board) != list(core.board) or list(full.hands) != list(core.hands):
         raise FormatError("core_tree: the core game must be the same game (players, board, hands)")
     full.strat, full.sum_dev = {}, core.sum_dev
+    full.core = core                                    # walk4 reads the core's shards on the GPU and maps them
 
     def walk(fn, cn, fstart, cstart, on, path):
         if fn.kind == "end":
@@ -154,6 +155,7 @@ def attach(full, core):
         except MenuError as e:
             raise FormatError(str(e))
         full.strat[fn.id] = Mapped(core.strat[cn.id], [m for m, _, _ in amap], on, len(fn.kids))
+        full.strat[fn.id].cid = cn.id
         for a, (_, near, child_on) in enumerate(amap):
             walk(fn.kids[a], cn.kids[near], fstart, cstart, child_on, f"{path}/{fn.acts[a]}")
 
