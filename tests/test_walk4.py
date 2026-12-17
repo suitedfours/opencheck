@@ -38,6 +38,7 @@ def run(n=24, seed=5, gpu=False, k=4):
         nboard = (5, 4, 3)[i % 3]
         doc, arrays, cols = random_spot(rng, k, nboard, sym=nboard < 5 and i % 2 == 1)
         res = {}
+        walk4.END_BYTES = 1 if i % 3 == 2 else 2 ** 30      # every third spot: one terminal per batch
         for on in (False, True):
             walk4.ON = on
             try:

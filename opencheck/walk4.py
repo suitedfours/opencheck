@@ -273,7 +273,7 @@ class Walk4(Walk):
                 hi = min(len(idx), lo + step)
                 vals = _end_values(ro, Rn, idx[lo:hi], pays[lo:hi], act[lo:hi], hero)
                 vals = xp.where(hd[None] & xp.asarray(act[lo:hi])[:, None, :, None], vals, 0.0)
-                e = min(hi, len(ends))
+                e = min(max(lo, len(ends)), hi)
                 if e > lo:
                     EV[xp.asarray(np.array(idx[lo:e]))] = vals[:e - lo]
                 if hi > e:
