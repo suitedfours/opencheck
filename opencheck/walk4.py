@@ -607,11 +607,11 @@ class ShardCache:
                         hlen = f.tell()
                         if not fortran and dtype == np.float32 and hlen <= 128:
                             self._npy[node] = (hlen, raw[start:start + hlen].tobytes(), shape)
-                    if fortran or dtype != np.float32:
+                    if fortran or dtype not in (np.dtype("<f4"), np.dtype("<f8")):
                         arr = np.load(z.open(info), allow_pickle=False)
                         shape = arr.shape
                     else:
-                        where = start + hlen
+                        where = (start + hlen, dtype.itemsize)
                 else:
                     arr = np.load(z.open(info), allow_pickle=False)
                     shape = arr.shape
@@ -664,11 +664,20 @@ class ShardCache:
         for A, ms in plan.items():
             starts = np.cumsum([0] + [r for _, r, _, _ in ms])
             buf = cupy.empty((int(starts[-1]), A, H), np.float32)
-            seg = np.array([(w, row * A * H, r * A * H) for (node, r, w, arr), row in zip(ms, starts[:-1]) if w is not None],
-                           np.int64).reshape(-1, 3)
-            if len(seg):
-                _copy_floats(draw, buf, seg)        # every stored float32 member out of the file's bytes, one kernel
-            x = buf.astype(np.float64)
+            x = cupy.empty((int(starts[-1]), A, H), np.float64)
+            for size, dst in ((4, buf), (8, x)):        # stored float32 and float64 members, one kernel each
+                seg = np.array([(w[0], row * A * H * size, r * A * H * size) for (node, r, w, arr), row
+                                in zip(ms, starts[:-1]) if w is not None and w[1] == size], np.int64).reshape(-1, 3)
+                if len(seg):
+                    _copy_bytes(draw, dst, seg)
+            f32 = np.zeros(int(starts[-1]), bool)
+            for (node, r, w, arr), row in zip(ms, starts[:-1]):
+                if w is not None and w[1] == 4:
+                    f32[row:row + r] = True
+            if f32.any():
+                sel = cupy.asarray(np.nonzero(f32)[0])
+                x[sel] = buf[sel].astype(np.float64)
+            del buf
             for (node, r, w, arr), row in zip(ms, starts[:-1]):
                 if w is None:
                     x[row:row + r] = cupy.asarray(np.asarray(arr, np.float64).reshape(r, A, H))
@@ -735,16 +744,16 @@ class ShardCache:
 _COPY = {}
 
 
-def _copy_floats(raw, buf, seg):
-    """buf (float32) gets, for each (byte offset in raw, first float in buf, count), that many floats out of raw's
-    bytes: one thread block per segment, copied byte by byte (offsets in a zip needn't be aligned)"""
+def _copy_bytes(raw, buf, seg):
+    """buf gets, for each (byte offset in raw, byte offset in buf, byte count), those bytes out of raw: one thread
+    block per segment, copied byte by byte (offsets in a zip needn't be aligned)"""
     import cupy
     if "k" not in _COPY:
         _COPY["k"] = cupy.RawKernel(r'''
-extern "C" __global__ void copy_floats(const unsigned char *raw, unsigned char *buf, const long long *seg) {
-  const long long src = seg[3 * blockIdx.x], dst = seg[3 * blockIdx.x + 1] * 4, nb = seg[3 * blockIdx.x + 2] * 4;
+extern "C" __global__ void copy_bytes(const unsigned char *raw, unsigned char *buf, const long long *seg) {
+  const long long src = seg[3 * blockIdx.x], dst = seg[3 * blockIdx.x + 1], nb = seg[3 * blockIdx.x + 2];
   for (long long b = threadIdx.x; b < nb; b += blockDim.x) buf[dst + b] = raw[src + b];
-}''', "copy_floats")
+}''', "copy_bytes")
     _COPY["k"]((len(seg),), (256,), (raw, buf, cupy.asarray(seg.reshape(-1))))
 
 
