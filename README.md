@@ -162,6 +162,13 @@ One JSON document:
   suit swap maps it to, the way solvers store one card per suit class. Files are read as the walk reaches them,
   so `--jobs` workers each hold one card's strategies. Write float32 uncompressed (`np.savez`): `--gpu` copies
   those straight to the GPU.
+- **core_tree** and **off_menu_rule** (optional, together): grade a full bet menu from a solver's answer on a
+  smaller one. `tree` is the full game; `core_tree` is the smaller tree in the same format, and the strategies
+  are for its decision nodes. `off_menu_rule` says how the full tree plays: `"nearest-size-v1"` is the only rule so
+  far. An action the core tree also has keeps its probability. Any other action gets 0, and the line after it
+  plays like the core line after the nearest bet size, sized as a fraction of the pot (ties to the smaller size).
+  Where that core line has ended or dealt out the board, the full line checks, or calls a bet. The full rule is in
+  `opencheck/coremenu.py`.
 - **strategy_sums** (optional, `true`): the rows are a solver's strategy sums, not normalized. They're normalized
   here the same way, and the report has no row-sum deviation.
 - **icm** (optional): `{"payouts": [50, 30, 20], "others": [41.5, 12]}` makes it a tournament spot. Payouts
