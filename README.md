@@ -91,7 +91,12 @@ How long it takes, single-threaded:
 | 6-player river, 68 to 82 hands, check or all-in | 6 to 7 min |
 | heads-up preflop push or fold, 550 hands | 83 s |
 
-With `--gpu` (needs CuPy), 5- and 6-player streets are worked out from every deal at once, as float64 matrix
+With `--gpu` (needs CuPy), 2- to 4-player spots are walked a street at a time on the GPU, every runout of a street
+at once. On one L40S, a heads-up flop with 950 hands and 372 decision nodes (7.2 GB of strategy shards) takes
+9.5 s, and a 3-way 3-bet flop with 876 decision nodes takes 6.4 to 8.8 s. Before, the same files took 64.5 s (128
+CPU processes) and 76.6 s.
+
+With `--gpu`, 5- and 6-player streets are worked out from every deal at once, as float64 matrix
 products. On one A100, the 6-player river above with a 2/3-pot bet too (2,917 terminals) takes 3.4 s. The same
 68 hands on the turn take 47 s with check or all-in on both streets and 219 s with a 2/3-pot bet on the turn.
 
@@ -155,7 +160,10 @@ One JSON document:
   card, like `Kh.npz`, holding every later node's array with that card's axis taken off (`[actions, hands]` right
   after it, `[52, actions, hands]` a street later). float32 or float64. A card with no file is read from one a
   suit swap maps it to, the way solvers store one card per suit class. Files are read as the walk reaches them,
-  so `--jobs` workers each hold one card's strategies.
+  so `--jobs` workers each hold one card's strategies. Write float32 uncompressed (`np.savez`): `--gpu` copies
+  those straight to the GPU.
+- **strategy_sums** (optional, `true`): the rows are a solver's strategy sums, not normalized. They're normalized
+  here the same way, and the report has no row-sum deviation.
 - **icm** (optional): `{"payouts": [50, 30, 20], "others": [41.5, 12]}` makes it a tournament spot. Payouts
   are the prizes for 1st, 2nd and so on. Others are the chips of everyone at the table who isn't in this spot.
   When a hand ends, each player's chips become their expected prize: 1st place goes to each player with
