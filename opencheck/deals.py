@@ -536,7 +536,10 @@ def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
     J = io.shape[1]
     C = P.shape[1]
     Ys = [xp.zeros((len(rows), C)) for rows, _, _ in own]
-    cstep = max(1, min(C, COL_CHUNK // max(1, (nblk + 1) * 8 * max(other.n, nS * G))))
+    budget = COL_CHUNK if xp is np else min(COL_CHUNK, int((xp.cuda.Device().mem_info[0] +
+                                                             xp.get_default_memory_pool().free_bytes()) * 0.25))
+    # per column: the right-hand sides X and V, Cum, and the products' temporaries
+    cstep = max(1, min(C, budget // max(1, (nblk + 1) * 8 * (other.n + 3 * nS * G))))
     for lo in range(0, C, cstep):
         hi = min(C, lo + cstep)
         c = hi - lo

@@ -136,7 +136,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.gpu:
         from .four import use_gpu
-        use_gpu()
+        try:
+            use_gpu()
+        except ImportError:
+            sys.exit("--gpu needs CuPy: pip install cupy-cuda12x (or cupy-cuda11x for CUDA 11)")
     if a.best_response and len(a.files) > 1:
         ap.error("--best-response takes one file")
     results, key = [], None
