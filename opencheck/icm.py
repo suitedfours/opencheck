@@ -12,11 +12,14 @@ lam * (equity after the hand - equity at the start of it), lam = all chips at th
 With one prize (winner takes all) that is exactly the chips won or lost. Gains are in the same units; divide by
 lam for prize money.
 
-Terminal values here enumerate every deal of the hero and of all but one opponent explicitly; the last opponent
+Three players: closed form, no hand enumerated (_values3): the chip game's class sums plus two ordered pair sums
+per region (both other players weaker than the hero, or both stronger), so it costs about what the chip showdown
+does. Four or more: terminal values enumerate every deal of the hero and of all but one opponent explicitly; the last opponent
 is summed in closed form per strength interval between the enumerated players' hands (inclusion-exclusion on the
 enumerated cards), and each interval decides the order of finish at the showdown, so the payoff of every deal is
 the ICM value of exactly what that deal pays. Heads-up the opponent's sums by strength (below, tied, above) come
 straight from prefix sums. Float64 throughout."""
+import os
 from functools import lru_cache
 
 import numpy as np
@@ -146,11 +149,213 @@ def values(ro, R, hero, pay, icm):
             u = [icm.value(pay, {p: 1, q: 0})[p], icm.value(pay, {p: 0, q: 0})[p], icm.value(pay, {p: 0, q: 1})[p]]
             out[:, p] = u[0] * a + u[1] * (b - a) + u[2] * (W - b)
         return np.where(hero, out, 0.0)
+    if k == 3 and FAST3:
+        return np.where(hero, _values3(ro, R, [p for p in range(3) if hero[:, p].any()], pay, icm), 0.0)
     for p in range(k):
         if hero[:, p].any():
             for b in range(N):
                 out[b, p] = _explicit(ro.hl, s[b], R[b], hero[b, p], p, pay, icm, ins)
     return np.where(hero, out, 0.0)
+
+
+# ---- 3 players ----
+#
+# Player p's payoff from a deal depends on the class of each other player's hand against p's (0 weaker, 1 tied,
+# 2 stronger) and, when both are weaker or both stronger, on which of the two is stronger (who wins the pot, or a
+# side pot, decides everyone's stacks). Write the payoff of a deal as K3[cx, cy, o], o = 0 if x is weaker than
+# y, 1 tied, 2 stronger. In the cells cx = cy = i (i = 0 or 2), with a, b, c = K3[i, i, 2], K3[i, i, 0], K3[i, i, 1],
+#   a [x > y] + b [x < y] + c [x = y] = (a + b) / 2 + (a - b) / 2 sgn(s_x - s_y) + (c - (a + b) / 2) [x = y]
+# so the value is the chip game's 3 x 3 class sum (showdown._classes3) with K[i, i] = (a + b) / 2, plus per
+# region two ordered pair sums over x, y in it, disjoint from each other and from the hero's hand:
+#   D = sum g(x) h(y) sgn(s_x - s_y),   E = sum g(x) h(y) [s_x = s_y]
+# (see _ordered). Everything is per (board, level, card) table lookups, like the chip sums: no hand is enumerated.
+
+FAST3 = os.environ.get("OPENCHECK_ICM_EXPLICIT") != "1"     # 1: the enumeration below for 3 players too
+
+
+def _kernel3(icm, pay, p, q):
+    """K3 [3, 3, 3] player p's payoff by (class of q[0], class of q[1], order of q[0] against q[1])"""
+    K = np.zeros((3, 3, 3))
+    base = {0: 0.0, 1: 10.0, 2: 20.0}
+    for cx in range(3):
+        for cy in range(3):
+            for o in range(3):
+                if cx != cy and o != (1 + (cx > cy) - (cx < cy)):
+                    continue
+                if cx == cy == 1 and o != 1:
+                    continue
+                rx, ry = base[cx], base[cy]
+                if cx == cy:
+                    rx += (o - 1) * 0.5
+                order = {p: 10.0, q[0]: rx, q[1]: ry}
+                K[cx, cy, o] = icm.value(pay, {w: order[w] for w in range(3) if pay.active[w]})[p]
+    for cx in range(3):                                 # cells where the order is implied: fill every o
+        for cy in range(3):
+            if cx != cy or cx == 1:
+                o = 1 + (cx > cy) - (cx < cy)
+                K[cx, cy, :] = K[cx, cy, o]
+    return K
+
+
+def _values3(ro, R, players, pay, icm):
+    from .showdown import _xp, _host, _dev, _classes3
+    out = np.zeros_like(R)
+    xp = _xp()
+    nb = _dev(ro.hl)["nb"]
+    jobs = {}
+    for p in players:
+        q = [x for x in range(3) if x != p]
+        K3 = _kernel3(icm, pay, p, q)
+        K = K3[:, :, 1].copy()
+        corr = []
+        for i in (0, 2):
+            a, b, c = K3[i, i, 2], K3[i, i, 0], K3[i, i, 1]
+            K[i, i] = 0.5 * (a + b)
+            corr.append((0.5 * (a - b), c - 0.5 * (a + b)))
+        jobs[p] = (q, K, corr)
+    sx = _ext(ro.hl)
+    for rows, c in ro.classes():
+        n = rows.stop - rows.start
+        Rb = xp.asarray(R[rows])
+        one, two, ordd = {}, {}, {}
+        for q, _, _ in jobs.values():
+            for x in q:
+                if x not in one:
+                    W = Rb[:, x]
+                    rc, tt = c.tables(W)
+                    Wp = xp.concatenate([W, xp.zeros((n, 1))], 1)
+                    one[x] = (W, rc, c.hero(rc, tt, W), Wp[:, nb["z"]], Wp[:, nb["pt"]], tt)
+            pair = tuple(q)
+            if pair not in two:
+                W = Rb[:, q[0]] * Rb[:, q[1]]
+                rc, tt = c.tables(W)
+                two[pair] = (W, c.hero(rc, tt, W), tt)
+        for p, (q, K, corr) in jobs.items():
+            v = _classes3(c, one[q[0]], one[q[1]], two[tuple(q)], xp.asarray(K), nb)
+            for (ai, bi), rev in zip(corr, (False, True)):
+                if ai == 0.0 and bi == 0.0:
+                    continue
+                key = (tuple(q), rev)
+                if key not in ordd:
+                    ordd[key] = _ordered(xp, c, Rb[:, q[0]], Rb[:, q[1]], nb, sx, rev, ro.hl)
+                D, E = ordd[key]
+                v = v + ai * D + bi * E
+            out[rows, p] = _host(v)
+    return out
+
+
+def _ext(hl):
+    """per neighbour slot: the hero card the two hands share (e) and the hero's other card (f)"""
+    from .showdown import _xp
+    xp = _xp()
+    key = ("icm3", xp.__name__)
+    got = getattr(hl, "_icm3", None)
+    if got is not None and got[0] == key:
+        return got[1]
+    nb = hl.neighbours()
+    o, z = nb["owner"], nb["z"]
+    h0, h1 = hl.hc[o, 0], hl.hc[o, 1]
+    in0 = (hl.hc[z, 0] == h0) | (hl.hc[z, 1] == h0)
+    e = np.where(in0, h0, h1)
+    f = np.where(in0, h1, h0)
+    d = {"e": e, "f": f}
+    if xp is not np:
+        d = {k2: xp.asarray(v) for k2, v in d.items()}
+    hl._icm3 = (key, d)
+    return d
+
+
+def _ordered(xp, c, g, h, nb, sx, rev, hl):
+    """D, E [n, H]: for each hero hand (level t on its board), over x (weights g) and y (weights h) both weaker
+    than it (rev: both stronger), disjoint from each other and from the hero's cards e1, e2:
+    D = sum g(x) h(y) sgn(s_x - s_y), E = sum g(x) h(y) [s_x = s_y].
+    Inclusion-exclusion on the hero's cards: with U = x u y, [U misses e1, e2] = 1 - [e1 in U] - [e2 in U] +
+    [both in U]. The first term is per (board, level) prefix sums; the others go over the hero's neighbour slots
+    z (a hand sharing card e with the hero, other card c; f the hero's other card, pt = {f, c}):
+      [e in x]: z is x, y anything below t avoiding z;  [e in y]: z is y, x avoiding z;
+      [e1 in x, e2 in y] (and swapped): z is x, y holds f, less y = pt (it shares c with x).
+    Hands at the hero's own level never count (x, y strictly below), so x or y = the hero's hand drops out."""
+    n, H = g.shape
+    L = c.L
+    lvl = (L - 1 - c.lvl) if rev else c.lvl
+    from .showdown import _dev
+    hc = _dev(hl)["hc"]
+    base = (xp.arange(n) * L)[:, None] + lvl
+    flat = base.ravel()
+
+    def tables(w):
+        wr = w.ravel()
+        per = (xp.bincount((base * 52 + hc[None, :, 0]).ravel(), wr, minlength=n * L * 52)
+               + xp.bincount((base * 52 + hc[None, :, 1]).ravel(), wr, minlength=n * L * 52)).reshape(n, L, 52)
+        tot = xp.bincount(flat, wr, minlength=n * L).reshape(n, L)
+        lt = xp.zeros((n, L + 1, 52))
+        xp.cumsum(per, 1, out=lt[:, 1:])
+        tlt = xp.zeros((n, L + 1))
+        xp.cumsum(tot, 1, out=tlt[:, 1:])
+        return per, lt, tot, tlt
+
+    Gc, Gclt, G, Glt = tables(g)
+    Hc, Hclt, Hh, Hlt = tables(h)
+    GH = xp.bincount(flat, (g * h).ravel(), minlength=n * L).reshape(n, L)
+
+    def pre(x):
+        o = xp.zeros((n, L + 1))
+        xp.cumsum(x, 1, out=o[:, 1:])
+        return o
+
+    S = pre(G * Hlt[:, :L] - Hh * Glt[:, :L]) - pre((Gc * Hclt[:, :L] - Hc * Gclt[:, :L]).sum(2))
+    T = pre(G * Hh) - pre((Gc * Hc).sum(2)) + pre(GH)
+    D = xp.take_along_axis(S, lvl, 1)
+    E = xp.take_along_axis(T, lvl, 1)
+
+    o, z, cc, pt = nb["owner"], nb["z"], nb["c"], nb["pt"]
+    e, f = sx["e"], sx["f"]
+    b = xp.arange(n)[:, None]
+    t = lvl[:, o]
+    uz = lvl[:, z]
+    m = uz < t
+    gz, hz = g[:, z], h[:, z]
+    hp = xp.concatenate([h, xp.zeros((n, 1))], 1)[:, pt]
+    lp = xp.concatenate([lvl, xp.full((n, 1), L + 1, lvl.dtype)], 1)[:, pt]
+
+    def at3(tab, u, card):
+        return tab[b, u, card[None, :]]
+
+    def at2(tab, u):
+        return xp.take_along_axis(tab, u, 1)
+
+    # sgn: sum over y < t holding `card` of h(y) sgn(u - s_y) = 2 Hc<(u) + Hc(u) - Hc<(t)
+    hw = 2 * at2(Hlt, uz) + at2(Hh, uz) - at2(Hlt, t)
+    gw = 2 * at2(Glt, uz) + at2(G, uz) - at2(Glt, t)
+
+    def hcw(card):
+        return 2 * at3(Hclt, uz, card) + at3(Hc, uz, card) - at3(Hclt, t, card)
+
+    def gcw(card):
+        return 2 * at3(Gclt, uz, card) + at3(Gc, uz, card) - at3(Gclt, t, card)
+
+    A = gz * (hw - hcw(e) - hcw(cc))
+    B = -hz * (gw - gcw(e) - gcw(cc))
+    C = gz * (hcw(f) - hp * xp.sign(uz - lp) * (lp < t))
+    sd = xp.where(m, C - A - B, 0.0)
+    A = gz * (at2(Hh, uz) - at3(Hc, uz, e) - at3(Hc, uz, cc) + hz)
+    B = hz * (at2(G, uz) - at3(Gc, uz, e) - at3(Gc, uz, cc) + gz)
+    C = gz * (at3(Hc, uz, f) - hp * (lp == uz))
+    se = xp.where(m, C - A - B, 0.0)
+    D = D + _seg(xp, sd, nb, H)
+    E = E + _seg(xp, se, nb, H)
+    return (-D if rev else D), E
+
+
+def _seg(xp, a, nb, H):
+    """sum slot values [n, P] by owner -> [n, H]"""
+    out = xp.zeros((a.shape[0], H))
+    if xp is np:
+        out[:, nb["heads"]] = np.add.reduceat(a, nb["starts"], axis=1)
+    else:
+        import cupyx
+        cupyx.scatter_add(out, (slice(None), nb["owner"]), a)
+    return out
 
 
 def _levels(s):
