@@ -55,9 +55,9 @@ class Payout:
         self.active, self.contrib, self.pots = active, contrib, pots
 
 
-def card_matrices(W, hc):
-    """weights [B, H] -> symmetric [B, 52, 52], M[b, x, y] = weight of combo {x, y}"""
-    M = _xp().zeros((W.shape[0], 52, 52))
+def card_matrices(W, hc, xp=None):
+    """weights [B, H] -> symmetric [B, 52, 52], M[b, x, y] = weight of combo {x, y} (on xp, else the showdown's)"""
+    M = (xp or _xp()).zeros((W.shape[0], 52, 52))
     M[:, hc[:, 0], hc[:, 1]] = W
     M[:, hc[:, 1], hc[:, 0]] = W
     return M
@@ -566,7 +566,7 @@ class Mat:
         self.Wp = np.concatenate([W, np.zeros((self.B, 1))], 1).ravel()     # padded: index hl.n reads 0
 
     def G(self):
-        return card_matrices(self.W, self.hl.hc)
+        return card_matrices(self.W, self.hl.hc, np)              # the explicit-tuple path runs on the host
 
 
 class Pair:
