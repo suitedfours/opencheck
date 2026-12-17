@@ -74,30 +74,35 @@ class Ranked:
     h that are weaker (lt) or not stronger (le). Total minus the two card groups plus h itself, each a prefix sum
     in strength order, read through index arrays built once per board set."""
 
-    def __init__(self, s, hc):
+    def __init__(self, s, hc, xp=np):
+        """s [N, H] strengths (on xp), hc [H, 2] the hands' cards. xp: numpy, or cupy for many() on the GPU (the same
+        integer index arrays, built there)"""
         N, H = s.shape
         self.N, self.H = N, H
-        order = np.argsort(s, axis=1, kind="stable")
-        ss = np.take_along_axis(s, order, 1)
-        first, last = _runs(ss)
-        lo, hi = np.empty_like(first), np.empty_like(last)
-        np.put_along_axis(lo, order, first, 1)
-        np.put_along_axis(hi, order, last + 1, 1)
-        self.order = order + np.arange(N)[:, None] * H
-        base = np.arange(N)[:, None] * (H + 1)
+        ar = lambda m: xp.arange(m, dtype=np.int64)
+        order = _sort(s, xp)
+        ss = xp.take_along_axis(s, order, 1)
+        first, last = _runs(ss, xp)
+        rows = ar(N)[:, None]
+        lo, hi = xp.empty_like(first), xp.empty_like(last)
+        lo[rows, order] = first
+        hi[rows, order] = last + 1
+        self.order = order + rows * H
+        base = rows * (H + 1)
         self.lo, self.hi = lo + base, hi + base
         # two entries per hand (one per card), sorted by card and then by strength
-        card = np.concatenate([hc[:, 0], hc[:, 1]])
-        key = card[None, :] * H + np.concatenate([lo, lo], 1)
-        eo = np.argsort(key, axis=1, kind="stable")
-        ks = np.take_along_axis(key, eo, 1)
-        gfirst, glast = _runs(np.take_along_axis(np.broadcast_to(card, key.shape), eo, 1))
-        rfirst, rlast = _runs(ks)
-        pos = np.empty_like(eo)
-        np.put_along_axis(pos, eo, np.broadcast_to(np.arange(2 * H), eo.shape), 1)
-        base = np.arange(N)[:, None] * (2 * H + 1)
-        pick = lambda a: np.take_along_axis(a, pos, 1) + base
-        self.entry = eo + np.arange(N)[:, None] * (2 * H)
+        hc = xp.asarray(hc)
+        card = xp.concatenate([hc[:, 0], hc[:, 1]])
+        key = card[None, :] * H + xp.concatenate([lo, lo], 1)
+        eo = _sort(key, xp)
+        ks = xp.take_along_axis(key, eo, 1)
+        gfirst, glast = _runs(xp.take_along_axis(xp.broadcast_to(card, key.shape), eo, 1), xp)
+        rfirst, rlast = _runs(ks, xp)
+        pos = xp.empty_like(eo)
+        pos[rows, eo] = xp.broadcast_to(ar(2 * H), eo.shape)
+        base = rows * (2 * H + 1)
+        pick = lambda a: xp.take_along_axis(a, pos, 1) + base
+        self.entry = eo + rows * (2 * H)
         self.g0, self.r0, self.r1, self.g1 = pick(gfirst), pick(rfirst), pick(rlast + 1), pick(glast + 1)
 
     def below(self, f):
@@ -116,17 +121,84 @@ class Ranked:
         return lt, le
 
 
-def _runs(a):
+    def many(self, f):
+        """f [T, N, H] on the current array module -> lt + le [T, N, H]: below() for T weight sets at once"""
+        xp = _xp()
+        key = xp.__name__
+        if getattr(self, "_on", (None,))[0] != key:
+            self._on = (key, {a: xp.asarray(getattr(self, a)) for a in ("order", "lo", "hi", "entry", "g0", "r0", "r1")})
+        d = self._on[1]
+        T, N, H = f.shape
+        C = xp.zeros((T, N, H + 1))
+        xp.cumsum(f.reshape(T, N * H)[:, d["order"]], 2, out=C[:, :, 1:])
+        C = C.reshape(T, -1)
+        E = xp.zeros((T, N, 2 * H + 1))
+        xp.cumsum(xp.concatenate([f, f], 2).reshape(T, 2 * N * H)[:, d["entry"]], 2, out=E[:, :, 1:])
+        E = E.reshape(T, -1)
+        g0 = E[:, d["g0"]]
+        lt_cards, le_cards = E[:, d["r0"]] - g0, E[:, d["r1"]] - g0
+        lt = C[:, d["lo"]] - lt_cards[:, :, :H] - lt_cards[:, :, H:]
+        le = C[:, d["hi"]] - le_cards[:, :, :H] - le_cards[:, :, H:] + f
+        return lt + le
+
+
+def values2_rows(ro, Rn, node, p, a1, a2):
+    """2 players, one row per (node, player): Rn [V, N, 2, H] reaches on the array module, node [J], p [J], and per
+    row the chips won in pots p holds alone (a1) and in pots both contest (a2) -> [J, N, H], p's winnings (the pots
+    only: chips put in aren't charged) for every hand (hands that can't be dealt: anything)"""
+    xp = _xp()
+    d = _dev(ro.hl)
+    f = Rn[xp.asarray(node), :, xp.asarray(1 - p)]                  # [J, N, H] the opponent's reach
+    pc = f @ d["cards"]
+    out = f.sum(-1, keepdims=True) - pc[..., d["hc"][:, 0]] - pc[..., d["hc"][:, 1]] + f
+    out *= xp.asarray(a1)[:, None, None]
+    sd = np.nonzero(a2)[0]
+    if len(sd):
+        ranked = ro.ranked(xp)
+        J, N, H = f.shape
+        step = max(1, CHUNK_BYTES // (N * H * 8))
+        for lo in range(0, len(sd), step):
+            j = xp.asarray(sd[lo:lo + step])
+            out[j] += ranked.many(f[j]) * xp.asarray(a2[sd[lo:lo + step]])[:, None, None]
+    return out
+
+
+def pots2(pay, p):
+    """(chips p wins in pots p holds alone, half the chips of the pots both players contest that p is in)"""
+    a1 = a2 = 0.0
+    for who, amount in pay.pots:
+        if p in who:
+            if len(who) == 1:
+                a1 += amount
+            else:
+                a2 += 0.5 * amount
+    return a1, a2
+
+
+CHUNK_BYTES = 2 ** 27        # bytes of opponent reaches per batch of heads-up terminals (the sums take ~8x that)
+
+
+def _sort(a, xp=np):
+    """a stable argsort along axis 1 of an int64 array [N, M] (ties broken by position, so any sort gives it)"""
+    M = a.shape[1]
+    lo = a.min()
+    return xp.argsort((a - lo) * M + xp.arange(M, dtype=np.int64)[None], axis=1)
+
+
+def _runs(a, xp=np):
     """a [N, M] sorted along axis 1 -> (first, last) index of each element's run of equal values"""
     N, M = a.shape
-    idx = np.broadcast_to(np.arange(M), a.shape)
-    new = np.ones(a.shape, bool)
+    idx = xp.broadcast_to(xp.arange(M, dtype=np.int64), a.shape)
+    new = xp.ones(a.shape, bool)
     new[:, 1:] = a[:, 1:] != a[:, :-1]
-    first = np.maximum.accumulate(np.where(new, idx, 0), 1)
-    end = np.ones(a.shape, bool)
+    end = xp.ones(a.shape, bool)
     end[:, :-1] = new[:, 1:]
-    last = M - 1 - np.maximum.accumulate(np.where(end[:, ::-1], idx, 0), 1)[:, ::-1]
-    return first, last
+    run = xp.cumsum(new, 1) - 1                          # each element's run, numbered along the row
+    at = (xp.arange(N, dtype=np.int64)[:, None] * M + run)
+    starts, ends = xp.zeros(N * M, np.int64), xp.zeros(N * M, np.int64)
+    starts[at[new]] = idx[new]
+    ends[at[end]] = idx[end]
+    return starts[at], ends[at]
 
 
 def values(ro, R, hero, pay):
@@ -274,15 +346,16 @@ class Classes:
         return t, r1, r2
 
 
-def _values3(ro, R, players, pay):
-    """values [N, 3, H] for the players listed; the per-player tables are built once and shared"""
-    out = np.zeros_like(R)
+def _values3(ro, R, players, pay, dev=False):
+    """values [N, 3, H] for the players listed; the per-player tables are built once and shared. dev: R and the
+    result on the current array module (else on the host)"""
+    out = _xp().zeros(R.shape) if dev else np.zeros_like(R)
     ks = {}
     for p in players:
         q = [x for x in range(3) if x != p]
         K = kernel(pay, p, q)
         if (K == K[0, 0]).all():
-            out[:, p] = K[0, 0] * _flat3(R[:, q[0]], R[:, q[1]], ro.hl)
+            out[:, p] = K[0, 0] * _flat3(R[:, q[0]], R[:, q[1]], ro.hl, dev)
         else:
             ks[p] = (q, K)
     if not ks:
@@ -306,7 +379,8 @@ def _values3(ro, R, players, pay):
                 rc, tt = c.tables(W)
                 two[pair] = (W, c.hero(rc, tt, W), tt)
         for p, (q, K) in ks.items():
-            out[rows, p] = _host(_classes3(c, one[q[0]], one[q[1]], two[tuple(q)], xp.asarray(K), nb))
+            v = _classes3(c, one[q[0]], one[q[1]], two[tuple(q)], xp.asarray(K), nb)
+            out[rows, p] = v if dev else _host(v)
     return out
 
 
@@ -338,11 +412,125 @@ def _classes3(c, G, Hh, GH, K, nb):
     return quad(Ag, Ah) - diag(Agh) - O
 
 
-def _flat3(g, h, hl):
-    """sum over x, y disjoint from each hand and each other of g(x) h(y), [N, H]"""
+# ---- 3 players, many terminals on the same boards at once ----
+# The same sums as _values3 / _classes3, with a leading axis over terminals: every table and slot gather of one batch
+# of boards is done for a group of terminals together, each with its own kernel K.
+
+TERM_BYTES = 2 ** 31         # bytes of per-terminal slot and table arrays in one group of 3-player terminals
+
+
+def values3_many(ro, Rs, pays, players):
+    """Rs [T, N, 3, H] reaches on the array module, pays [T] Payouts, players [T] lists of players whose values are
+    wanted (their K must depend on strength) -> [T, N, 3, H] on the array module, zero for the other players"""
+    xp = _xp()
+    T, N, _, H = Rs.shape
+    out = xp.zeros(Rs.shape)
+    nb = _dev(ro.hl)["nb"]
+    P = len(ro.hl.neighbours()["z"])
+    for p in range(3):
+        ts = [t for t in range(T) if p in players[t]]
+        if not ts:
+            continue
+        q = [x for x in range(3) if x != p]
+        K = np.stack([kernel(pays[t], p, q) for t in ts])
+        for rows, c in ro.classes():
+            n = rows.stop - rows.start
+            per = n * (P * 6 + c.L * 52 * 12 + H * 30) * 8
+            step = max(1, TERM_BYTES // per)
+            for lo in range(0, len(ts), step):
+                tsel = ts[lo:lo + step]
+                Rb = Rs[xp.asarray(np.array(tsel)), rows]                   # [Tc, n, 3, H]
+                G, Hh = (_one_many(c, Rb[:, :, x], nb) for x in q)
+                GH = _pair_many(c, Rb[:, :, q[0]] * Rb[:, :, q[1]])
+                out[xp.asarray(np.array(tsel)), rows, p] = _classes3_many(c, G, Hh, GH, xp.asarray(K[lo:lo + step]), nb)
+    return out
+
+
+def _tables_many(c, W):
+    """Classes.tables for W [Tc, n, H]: rc [3, Tc, n * L * 52], tt [3, Tc, n, L]"""
+    xp = _xp()
+    Tc, n, H = W.shape
+    L = c.L
+    M = n * L * 52
+    w = W.ravel()
+    off = xp.arange(Tc)[:, None] * M
+    at = (xp.bincount((c.card[0][None] + off).ravel(), w, minlength=Tc * M)
+          + xp.bincount((c.card[1][None] + off).ravel(), w, minlength=Tc * M)).reshape(Tc, n, L, 52)
+    cum = xp.cumsum(at, 2)
+    rc = xp.empty((3, Tc, n, L, 52))
+    xp.subtract(cum, at, out=rc[0])
+    rc[1] = at
+    xp.subtract(cum[:, :, -1:], cum, out=rc[2])
+    tat = xp.bincount((c.flat[None] + xp.arange(Tc)[:, None] * (n * L)).ravel(), w, minlength=Tc * n * L).reshape(Tc, n, L)
+    tc = xp.cumsum(tat, 2)
+    return rc.reshape(3, Tc, M), xp.stack([tc - tat, tat, tc[:, :, -1:] - tc])
+
+
+def _hero_many(c, rc, tt, W):
+    """Classes.hero for a group of terminals: [3, Tc, n, H] each"""
+    Tc, n, H = W.shape
+    tv = tt.reshape(3, Tc, n * c.L)[:, :, c.flat].reshape(3, Tc, n, H)
+    r1 = rc[:, :, c.card[0]].reshape(3, Tc, n, H)
+    r2 = rc[:, :, c.card[1]].reshape(3, Tc, n, H)
+    t = tv - r1 - r2
+    t[1] += W
+    return t, r1, r2
+
+
+def _one_many(c, W, nb):
+    xp = _xp()
+    rc, tt = _tables_many(c, W)
+    Wp = xp.concatenate([W, xp.zeros(W.shape[:2] + (1,))], 2)
+    return W, rc, _hero_many(c, rc, tt, W), Wp[:, :, nb["z"]], Wp[:, :, nb["pt"]], tt
+
+
+def _pair_many(c, W):
+    rc, tt = _tables_many(c, W)
+    return W, _hero_many(c, rc, tt, W), tt
+
+
+def _classes3_many(c, G, Hh, GH, K, nb):
+    """_classes3 for a group of terminals, K [Tc, 3, 3] -> [Tc, n, H]"""
+    g, rg, (Ag, g1, g2), gz, _, _ = G
+    h, rh, (Ah, h1, h2), hz, hpt, _ = Hh
+    gh, (Agh, gh1, gh2), tgh = GH
+    xp = _xp()
+    Tc, n, H = g.shape
+    L = c.L
+    M = n * L * 52
+    dK = xp.stack([K[:, i, i] for i in range(3)], 1)                 # [Tc, 3]
+
+    def quad(a, b):
+        return (a * xp.einsum("tij,jt...->it...", K, b)).sum(0)
+
+    def diag(a):
+        return xp.einsum("ti,it...->t...", dK, a)
+
+    RA = xp.einsum("tij,itm->jtm", K, rg)                              # RA[j] = sum_i K[i, j] r_g,i
+    RB = xp.einsum("tij,jtm->itm", K, rh)                              # RB[i] = sum_j K[i, j] r_h,j
+    S = (RA * rh).sum(0).reshape(Tc, n, L, 52).sum(3)                 # [Tc, n, L]
+    O = (S - 2 * diag(tgh)).reshape(Tc, n * L)[:, c.flat].reshape(Tc, n, H)
+    O -= quad(g1, h1) + quad(g2, h2) - diag(gh1 + gh2)
+    O += 2 * diag(gh1 + gh2) - 4 * dK[:, 1, None, None] * gh
+    RAt = xp.moveaxis(RA, 1, 0).reshape(Tc, 3 * M)
+    RBt = xp.moveaxis(RB, 1, 0).reshape(Tc, 3 * M)
+    term = hz * RAt[:, c.tix]
+    term += gz * (RBt[:, c.tix] - hpt * K.reshape(Tc, 9)[:, c.kzp])
+    if xp is _numpy:
+        O[:, :, nb["heads"]] -= np.add.reduceat(term, nb["starts"], axis=2)
+    else:
+        import cupyx
+        seg = xp.zeros_like(O)
+        cupyx.scatter_add(seg, (slice(None), slice(None), nb["owner"]), term)
+        O -= seg
+    return quad(Ag, Ah) - diag(Agh) - O
+
+
+def _flat3(g, h, hl, dev=False):
+    """sum over x, y disjoint from each hand and each other of g(x) h(y), [N, H] (dev: on the array module)"""
     np = _xp()
     d = _dev(hl)
-    out = _numpy.empty(g.shape)
+    out = np.empty(g.shape) if dev else _numpy.empty(g.shape)
     step = max(1, SLOTS // 2704)
     e1, e2 = d["hc"][:, 0], d["hc"][:, 1]
     cards = d["cards"]
@@ -362,7 +550,8 @@ def _flat3(g, h, hl):
         O -= (uH[:, e1] + uH[:, e2] - Hh * (rg[:, e1] + rg[:, e2]) + uG[:, e1] + uG[:, e2] - G * (rh[:, e1] + rh[:, e2])
               - M[:, e1, e2] - M[:, e2, e1])
         O += 2 * (rgh[:, e1] + rgh[:, e2] - 2 * gh)
-        out[lo:lo + step] = _host(Tg * Th - Y - O)
+        v = Tg * Th - Y - O
+        out[lo:lo + step] = v if dev else _host(v)
     return out
 
 

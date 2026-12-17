@@ -113,6 +113,9 @@ class Walk4(Walk):
         self.timing = {}                            # seconds by part (GPU kernels included once they finish)
         self._streets = {}
         self.cache = None                           # a strategy reader for the GPU (shards), else game.strat
+        if _xp() is not np and len(game.board) == 3 and game.ndeal and game.k <= 3 and getattr(game.hl, "rivers", None) is None:
+            from .runouts import river_strengths              # every river's hand strengths in one pass
+            game.hl.rivers = (tuple(game.board), river_strengths(game.board, game.hl, _xp()))
         if _xp() is not np:
             first = next((n for n in game.decisions() if n.depth >= 1), None)
             from .shards import Lazy
@@ -241,8 +244,11 @@ class Walk4(Walk):
         t0 = _clock()
         ends = [(i, st.nodes[i].pay) for i in st.ends]
         charged = [(i, n.player) for lv in st.levels for i, n, c in zip(lv.D, lv.nodes, lv.charged) if c]
-        if xp is not np and FOURK:
-            from . import fourk
+        if xp is not np and ((FOURK and k == 4) or (THREEK and k == 3)):
+            if k == 4:
+                from . import fourk
+            else:
+                from . import threek as fourk
             # W_p(n) is the sum p's sweep reaches at a showdown right below n once every hand is in: read it there
             wat, rest = {}, []
             for i, p in charged:
@@ -255,24 +261,24 @@ class Walk4(Walk):
             fourk.ends(ro, Rn, EV, ends, self.hero, Wn, wat)
             fourk.weights(ro, Rn, Wn, rest, self.hero)
         else:
-            from .four import values4
-            hero = self.hero[None] & ro.live[:, None, :]
-            Rs, pays, heroes = [], [], []
-            for i, pay in ends:
-                Rs.append(Rn[i])
-                pays.append(Payout(pay.active, np.zeros(k), pay.pots))
-                heroes.append(hero & np.asarray(pay.active)[None, :, None])
-            for i, p in charged:
-                Rs.append(Rn[i])
-                pays.append(Payout(np.eye(k, dtype=bool)[p], np.zeros(k), [((p,), 1.0)]))
-                heroes.append(hero & np.eye(k, dtype=bool)[p][None, :, None])
-            if Rs:
-                vals = values4(ro.levels, ro.hc, Rs, pays, heroes)
-                for j, (i, _) in enumerate(ends):
-                    EV[i] = np.where(heroes[j], vals[j], 0.0)
-                for j, (i, p) in enumerate(charged):
-                    v = np.where(heroes[len(ends) + j], vals[len(ends) + j], 0.0)
-                    Wn[i] = v[:, p]
+            hero = self.hero[None] & ro.live[:, None, :]                   # [N, k, H]
+            eye = np.eye(k, dtype=bool)
+            idx = [i for i, _ in ends] + [i for i, _ in charged]
+            pays = [Payout(pay.active, np.zeros(k), pay.pots) for _, pay in ends]
+            pays += [Payout(eye[p], np.zeros(k), [((p,), 1.0)]) for _, p in charged]
+            act = np.array([np.asarray(pay.active, bool) for pay in pays]).reshape(-1, k) & hero.any((0, 2))
+            hd = xp.asarray(hero)
+            step = max(1, END_BYTES // max(1, Rn[0].nbytes))
+            for lo in range(0, len(idx), step):
+                hi = min(len(idx), lo + step)
+                vals = _end_values(ro, Rn, idx[lo:hi], pays[lo:hi], act[lo:hi], hero)
+                vals = xp.where(hd[None] & xp.asarray(act[lo:hi])[:, None, :, None], vals, 0.0)
+                e = min(hi, len(ends))
+                if e > lo:
+                    EV[xp.asarray(np.array(idx[lo:e]))] = vals[:e - lo]
+                if hi > e:
+                    ps = np.array([p for _, p in charged[e - len(ends):hi - len(ends)]])
+                    Wn[xp.asarray(np.array(idx[e:hi]))] = vals[xp.arange(e - lo, hi - lo), :, xp.asarray(ps)]
         self._tick("terminals", t0)
 
     def _tick(self, key, t0):
@@ -342,9 +348,66 @@ class Walk4(Walk):
         return out
 
 
+def _end_values(ro, Rn, idx, pays, act, hero):
+    """the values at nodes idx of a street (reaches Rn[idx]) under payouts pays, for the players act [T, k] says are
+    wanted (hero [N, k, H]: the hands whose values are wanted): [T, N, k, H] on the array module, anything outside
+    those"""
+    k, xp = Rn.shape[2], _xp()
+    if k == 2:
+        from .showdown import pots2, values2_rows
+        rows = [(j, p, *pots2(pay, p)) for j, pay in enumerate(pays) for p in (0, 1) if act[j, p]]
+        rows = [r for r in rows if r[2] or r[3]]
+        out = xp.zeros((len(idx),) + Rn.shape[1:])
+        if rows:
+            js, ps, a1, a2 = (np.array(x) for x in zip(*rows))
+            out[xp.asarray(js), :, xp.asarray(ps)] = values2_rows(ro, Rn, np.array(idx)[js], ps, a1, a2)
+        return out
+    if k == 3:
+        # a player whose payoff doesn't depend on strength (K one number: folds, pots nobody contests, W_p) needs
+        # only the other two's disjoint-pair sum: those rows of every node go through _flat3 together; the rest
+        # through values3_many, a group of nodes at a time
+        from .showdown import _flat3, kernel, values3_many
+        out = xp.zeros((len(idx),) + Rn.shape[1:])
+        flat, sd = [], []
+        for j, pay in enumerate(pays):
+            rest = []
+            for p in range(3):
+                if not act[j, p]:
+                    continue
+                q = [x for x in range(3) if x != p]
+                K = kernel(pay, p, q)
+                if (K == K[0, 0]).all():
+                    flat.append((j, p, q, float(K[0, 0])))
+                else:
+                    rest.append(p)
+            if rest:
+                sd.append((j, rest))
+        if sd:
+            js = np.array([j for j, _ in sd])
+            out[xp.asarray(js)] = values3_many(ro, Rn[xp.asarray(np.array(idx)[js])], [pays[j] for j in js],
+                                               [rest for _, rest in sd])
+        N = Rn.shape[1]
+        step = max(1, FLAT_ROWS // N)
+        for lo in range(0, len(flat), step):
+            part = flat[lo:lo + step]
+            g = xp.concatenate([Rn[idx[j]][:, q[0]] for j, _, q, _ in part])
+            h = xp.concatenate([Rn[idx[j]][:, q[1]] for j, _, q, _ in part])
+            v = _flat3(g, h, ro.hl, dev=True).reshape(len(part), N, -1)
+            js, ps = np.array([j for j, _, _, _ in part]), np.array([p for _, p, _, _ in part])
+            Ks = xp.asarray(np.array([K for _, _, _, K in part]))
+            out[xp.asarray(js), :, xp.asarray(ps)] = Ks[:, None, None] * v
+        return out
+    from .four import values4
+    heroes = [hero & a[None, :, None] for a in act]
+    return xp.stack([xp.asarray(v) for v in values4(ro.levels, ro.hc, [Rn[i] for i in idx], pays, heroes)])
+
+
+FLAT_ROWS = 2 ** 14         # 3 players: rows (node x runout) of disjoint-pair sums worked out at once
+END_BYTES = 2 ** 30         # bytes of heads-up terminal reaches whose values are worked out at once
 STREET_BYTES_GPU = 2 ** 34   # the same on the GPU, at most a quarter of its free memory
 LEVEL_NODES = 128           # decision nodes of one level whose values are combined at once
 FOURK = True                # on the GPU: terminal values from opencheck.fourk's kernel (else four.values4)
+THREEK = True               # on the GPU, 3 players: from opencheck.threek's kernel (else showdown.values3_many)
 STREET_BYTES = 2 ** 31      # reaches and values of one group of a street's roots (three arrays of nodes x rows)
 
 
@@ -353,6 +416,33 @@ def _size(n):
     if n.kind != "dec":
         return 1
     return 1 + sum(_size(c) for c in n.kids)
+
+
+def _read(path, raw):
+    """the file's bytes into raw, in READERS threads at once (a page cache or an NVMe disk serves them in parallel)"""
+    size = len(raw)
+    view = memoryview(raw)
+    step = max(1 << 24, -(-size // READERS))
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        def part(lo):
+            got = lo
+            while got < min(size, lo + step):
+                n = os.preadv(fd, [view[got:min(size, lo + step)]], got)
+                if n <= 0:
+                    raise OSError(f"{path}: short read")
+                got += n
+        if size <= step:
+            part(0)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(READERS) as ex:
+                list(ex.map(part, range(0, size, step)))
+    finally:
+        os.close(fd)
+
+
+READERS = 8                 # threads reading one strategy file
 
 
 def _clock():
@@ -487,8 +577,7 @@ class ShardCache:
             mem = cupy.cuda.alloc_pinned_memory(size)
             self._pinned = (mem, size)
         raw = np.frombuffer(self._pinned[0], np.uint8, size)
-        with open(path, "rb") as f:
-            f.readinto(memoryview(raw))
+        _read(path, raw)
         want = self.want
         H = self.g.H
         plan, seen = {}, set()
