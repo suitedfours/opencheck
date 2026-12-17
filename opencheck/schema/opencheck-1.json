@@ -125,6 +125,12 @@
   "strategy_sums": {
    "type": "boolean"
   },
+  "core_tree": {
+   "$ref": "#/definitions/node"
+  },
+  "off_menu_rule": {
+   "type": "string"
+  },
   "solver": {
    "type": "object"
   }
