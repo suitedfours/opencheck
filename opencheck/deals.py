@@ -184,7 +184,7 @@ def board_values(hl, s, live, R, pays, hero):
         budget = COL_BYTES
     else:               # free device memory, counting what CuPy's pool holds but isn't using
         budget = int((xp.cuda.Device().mem_info[0] + xp.get_default_memory_pool().free_bytes()) * 0.6)
-    nS = _subsets(xp, sa, sb)[0].shape[0]
+    nS = common_index(xp, sa, sb)[2]
     if PREFIX:          # PA, PB, YA1, YB1, a player's sums and the read-out (the pots are done by _pots)
         per_col = 8 * (sa.n + sb.n) * 4 + 8 * (sa.n * len(A) + sb.n * len(B)) + 16 * max(sa.n, sb.n) + 16 * nS
     else:
@@ -210,10 +210,11 @@ def _columns(xp, sa, sb, s, R, c1, jobs, H, k):
     PA, PB = sa.product(xp, Rd), sb.product(xp, Rd)
     # each job: its side, the kernel's per-half factors, the columns and their amounts
     work = {"A": [], "B": []}
-    UA, UB = _subsets(xp, sa, sb)
     # the no-shared-card products by inclusion-exclusion on the shared cards: sum over b avoiding a of PB(b) is
-    # sum over card sets S in a of (-1)^|S| times the PB weight of halves b that hold all of S
-    YA1, YB1 = UA.T @ (UB @ PB), UB.T @ (UA @ PA)
+    # sum over card sets S in a of (-1)^|S| times the PB weight of halves b that hold all of S (_subsets' UA, UB, a
+    # chunk of halves at a time)
+    ia, ib, nS = common_index(xp, sa, sb)
+    YA1, YB1 = _through(xp, ia, ib, nS, PB, True), _through(xp, ib, ia, nS, PA, False)
     for (r, p, who), cols in sorted(jobs.items(), key=lambda kv: kv[0][0]):
         own, other = (sa, sb) if p in sa.players else (sb, sa)
         if PREFIX and bool((other.dbest(xp, dev(s[r].astype(np.int64)), who, None, r)[0] >= 0).any()):
@@ -302,22 +303,71 @@ class Clock:
 
 def common_index(xp, sa, sb):
     """for each side, [n, 2^c] int32: the index of each card subset of each half in the sorted list of card sets
-    both sides hold (the empty set included), -1 when only this side holds it; and that list's length"""
+    both sides hold (the empty set included), -1 when only this side holds it; and that list's length. The subsets
+    are made HALF_CHUNK halves at a time, so their uint64 masks never exist for every half at once."""
     got = getattr(sa, "_cidx", None)
     if got is not None and got[0] is sb and got[1] is xp:
         return got[2]
-    subs = [submasks(xp, side)[0] for side in (sa, sb)]
-    common = xp.unique(subs[0])
-    common = common[_member(xp, xp.unique(subs[1]), common)]
-    out = []
-    for sub in subs:
-        pos = xp.searchsorted(common, sub)
-        hit = (pos < len(common)) & (common[xp.minimum(pos, len(common) - 1)] == sub)
-        out.append(xp.where(hit, pos, -1).astype(np.int32))
+    uniq = []
     for side in (sa, sb):
-        side._sub = None                     # the masks were only needed for this
+        parts = [xp.unique(sub) for _, _, sub in _sub_chunks(xp, side)]
+        uniq.append(xp.unique(xp.concatenate(parts)) if parts else xp.zeros(0, np.uint64))
+    common = uniq[0][_member(xp, uniq[1], uniq[0])] if len(uniq[1]) else uniq[0][:0]
+    out = []
+    for side in (sa, sb):
+        idx = None
+        for lo, hi, sub in _sub_chunks(xp, side):
+            if idx is None:
+                idx = xp.empty((side.n, sub.shape[1]), np.int32)
+            pos = xp.searchsorted(common, sub)
+            hit = (pos < len(common)) & (common[xp.minimum(pos, len(common) - 1)] == sub)
+            idx[lo:hi] = xp.where(hit, pos, -1)
+            del pos, hit, sub
+        out.append(idx if idx is not None else xp.zeros((0, 1), np.int32))
     sa._cidx = (sb, xp, (out[0], out[1], len(common)))
     return sa._cidx[2]
+
+
+def _sub_chunks(xp, side):
+    """(lo, hi, every card subset of halves lo:hi as uint64 masks [hi - lo, 2^c]) over the side's halves"""
+    for lo in range(0, side.n, HALF_CHUNK):
+        hi = min(side.n, lo + HALF_CHUNK)
+        sub, _ = submasks_of(xp, side.M[lo:hi])
+        yield lo, hi, sub
+
+
+def _u_chunks(xp, idx, nS, signed):
+    """the side's rows of UA / UB (see _subsets) HALF_CHUNK halves at a time: (lo, hi, U [nS, hi - lo]) on xp"""
+    J = idx.shape[1]
+    sign = xp.asarray(np.where(np.array([bin(x).count("1") for x in range(J)]) % 2, -1.0, 1.0))
+    for lo in range(0, idx.shape[0], HALF_CHUNK):
+        hi = min(idx.shape[0], lo + HALF_CHUNK)
+        part = idx[lo:hi]
+        ok = part >= 0
+        if xp is np:
+            rows, j = np.nonzero(ok)
+            yield lo, hi, _Sparse(part[rows, j], rows, sign[j] if signed else np.ones(len(rows)), (nS, hi - lo))
+            continue
+        from cupyx.scipy.sparse import csr_matrix
+        ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(ok.sum(1))]).astype(np.int32)
+        val = (xp.broadcast_to(sign, part.shape) if signed else xp.ones(part.shape))[ok]
+        yield lo, hi, csr_matrix((val, part[ok], ptr), shape=(hi - lo, nS)).T
+        del ok, val, ptr
+
+
+def _through(xp, io, ix, nS, P, own_signed):
+    """U_own^T (U_other P): for each own half, the sum over card sets S it holds (signed (-1)^|S| on whichever side
+    _subsets signs, side A) of the P weight of the other side's halves holding S"""
+    acc = xp.zeros((nS, P.shape[1]))
+    for lo, hi, U in _u_chunks(xp, ix, nS, not own_signed):
+        acc += U @ P[lo:hi]
+    out = xp.empty((io.shape[0], P.shape[1]))
+    for lo, hi, U in _u_chunks(xp, io, nS, own_signed):
+        out[lo:hi] = U.T @ acc
+    return out
+
+
+HALF_CHUNK = 2 ** 20        # halves whose card subsets (and their sparse rows) are made at once
 
 
 def _subsets(xp, sa, sb):
@@ -377,11 +427,19 @@ def submasks(xp, side):
     got = getattr(side, "_sub", None)
     if got is not None and got[0] is xp:
         return got[1], got[2]
-    cards = np.sort(np.unpackbits(side.M.view(np.uint8).reshape(-1, 8), axis=1, bitorder="little").nonzero()[1]
-                    .reshape(side.n, -1), 1).astype(np.uint64)
-    c = cards.shape[1]
+    sub, sign = submasks_of(xp, side.M)
+    side._sub = (xp, sub, sign)
+    return sub, sign
+
+
+def submasks_of(xp, M):
+    """every card subset of each card mask in M [n] (uint64, each with the same card count): [n, 2^c] and signs"""
+    n = len(M)
+    c = int(np.unpackbits(M[:1].view(np.uint8)).sum()) if n else 0
+    cards = np.sort(np.unpackbits(M.view(np.uint8).reshape(-1, 8), axis=1, bitorder="little").nonzero()[1]
+                    .reshape(n, -1), 1).astype(np.uint64) if n else np.zeros((0, c), np.uint64)
     bits = [xp.asarray(np.uint64(1) << cards[:, i]) for i in range(c)]
-    sub = xp.zeros((side.n, 1 << c), np.uint64)
+    sub = xp.zeros((n, 1 << c), np.uint64)
     size = np.zeros(1 << c, np.int64)
     for j in range(1, 1 << c):
         low = j & -j
@@ -389,7 +447,6 @@ def submasks(xp, side):
         sub[:, j] = sub[:, j ^ low] | bits[i]
         size[j] = size[j ^ low] + 1
     sign = np.where(size % 2, -1.0, 1.0)
-    side._sub = (xp, sub, sign)
     return sub, sign
 
 
@@ -466,15 +523,10 @@ def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
     slot: the other halves' slots, c_oth their tie counts. cidx: own and other halves' subset indices into the
     common card sets (common_index). `cache` keeps the other side's cells for one (board, pot)."""
     io, ix, nS = cidx
-    if "E" not in cache:
-        cells, vb, ones = other.cells(xp, ix)
-        cells = cells * np.int32(G) + slot[vb]
-        if xp is np:
-            cache["E"] = _Sparse(cells.astype(np.int64), vb, ones, (nS * G, other.n))
-        else:                       # the transpose as CSR, rows (halves) in order: no sort
-            from cupyx.scipy.sparse import csr_matrix
-            cache["E"] = csr_matrix((ones, cells, other._cells[3]), shape=(other.n, nS * G)).T
-        del cells
+    if "blocks" not in cache:
+        # the other side's (cell, half) incidence, a chunk of halves at a time; kept when it fits in E_BYTES
+        nnz = int((ix >= 0).sum())
+        cache["E"] = list(_cell_chunks(xp, ix, nS, G, slot)) if nnz * 16 <= E_BYTES else None
         nb = max(1, int(c_oth.max()))                   # tie counts in the other half: 1 to nb
         cw = c_oth.astype(np.float64)
         cache["blocks"] = [None] if nb == 1 else [None] + [cw == cc for cc in range(1, nb + 1)]
@@ -490,8 +542,11 @@ def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
         c = hi - lo
         Pc = P[:, lo:hi]
         # blocks: P (becomes Cum), then P where c_b = 1, 2, .. when more than one can tie
-        V = E @ xp.concatenate([Pc if b is None else Pc * b[:, None] for b in blocks], 1)       # [nS G, nblk c]
-        del Pc
+        X = xp.concatenate([Pc if b is None else Pc * b[:, None] for b in blocks], 1)
+        V = xp.zeros((nS * G, X.shape[1]))                                                       # [nS G, nblk c]
+        for lo2, hi2, Ec in (E if E is not None else _cell_chunks(xp, ix, nS, G, slot)):
+            V += Ec @ X[lo2:hi2]
+        del Pc, X
         V = xp.ascontiguousarray(V)                        # the sparse product may come back column-major
         Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nblk * c)[:, :, :c], axis=1).reshape(nS * G, c))
         clock("prefix: cells x P")
@@ -522,6 +577,26 @@ def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
         del V, Cum
         clock("prefix: gather")
     return Ys
+
+
+def _cell_chunks(xp, ix, nS, G, slot):
+    """(lo, hi, E [nS G, hi - lo]): halves lo:hi's cells, (card set both sides hold, level slot), as a 0/1 matrix"""
+    for lo in range(0, ix.shape[0], HALF_CHUNK):
+        hi = min(ix.shape[0], lo + HALF_CHUNK)
+        part = ix[lo:hi]
+        ok = part >= 0
+        cols = (part.astype(np.int64) * G + slot[lo:hi, None])[ok]
+        if xp is np:
+            rows = np.nonzero(ok)[0]
+            yield lo, hi, _Sparse(cols, rows, np.ones(len(rows)), (nS * G, hi - lo))
+            continue
+        from cupyx.scipy.sparse import csr_matrix
+        ptr = xp.concatenate([xp.zeros(1, np.int64), xp.cumsum(ok.sum(1))]).astype(np.int32)
+        yield lo, hi, csr_matrix((xp.ones(len(cols)), cols.astype(np.int32), ptr), shape=(hi - lo, nS * G)).T
+        del ok, cols, ptr
+
+
+E_BYTES = 2 ** 31           # most bytes of the other side's cells kept for all of a pot's columns
 
 
 def _last(holder, key):
