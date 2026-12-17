@@ -540,18 +540,18 @@ def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
                                                              xp.get_default_memory_pool().free_bytes()) * 0.25))
     # per column: the right-hand sides X and V, Cum, and the products' temporaries
     cstep = max(1, min(C, budget // max(1, (nblk + 1) * 8 * (other.n + 3 * nS * G))))
-    for lo in range(0, C, cstep):
+    lo = 0
+    while lo < C:
         hi = min(C, lo + cstep)
         c = hi - lo
-        Pc = P[:, lo:hi]
-        # blocks: P (becomes Cum), then P where c_b = 1, 2, .. when more than one can tie
-        X = xp.concatenate([Pc if b is None else Pc * b[:, None] for b in blocks], 1)
-        V = xp.zeros((nS * G, X.shape[1]))                                                       # [nS G, nblk c]
-        for lo2, hi2, Ec in (E if E is not None else _cell_chunks(xp, ix, nS, G, slot)):
-            V += Ec @ X[lo2:hi2]
-        del Pc, X
-        V = xp.ascontiguousarray(V)                        # the sparse product may come back column-major
-        Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nblk * c)[:, :, :c], axis=1).reshape(nS * G, c))
+        try:
+            V, Cum = _cells_times(xp, P[:, lo:hi], blocks, E, ix, nS, G, slot, nblk, c)
+        except Exception as e:                         # out of GPU memory: the same columns in smaller pieces
+            if xp is np or "OutOfMemory" not in type(e).__name__ or cstep == 1:
+                raise
+            xp.get_default_memory_pool().free_all_blocks()
+            cstep = max(1, cstep // 2)
+            continue
         clock("prefix: cells x P")
         for (rows, La, t), Y in zip(own, Ys):
             if xp is np:
@@ -579,6 +579,7 @@ def _prefix(xp, cidx, other, G, own, slot, c_oth, P, cache, clock):
                 del Yc
         del V, Cum
         clock("prefix: gather")
+        lo = hi
     return Ys
 
 
@@ -600,6 +601,19 @@ def _cell_chunks(xp, ix, nS, G, slot):
 
 
 E_BYTES = 2 ** 31           # most bytes of the other side's cells kept for all of a pot's columns
+
+
+def _cells_times(xp, Pc, blocks, E, ix, nS, G, slot, nblk, c):
+    """V [nS G, nblk c]: the other side's cells times the columns Pc (and Pc on each tie count), and Cum, V's prefix
+    sums over the level slots of each card set"""
+    X = xp.concatenate([Pc if b is None else Pc * b[:, None] for b in blocks], 1)
+    V = xp.zeros((nS * G, X.shape[1]))
+    for lo2, hi2, Ec in (E if E is not None else _cell_chunks(xp, ix, nS, G, slot)):
+        V += Ec @ X[lo2:hi2]
+    del X
+    V = xp.ascontiguousarray(V)                        # the sparse product may come back column-major
+    Cum = xp.ascontiguousarray(xp.cumsum(V.reshape(nS, G, nblk * c)[:, :, :c], axis=1).reshape(nS * G, c))
+    return V, Cum
 
 
 def _last(holder, key):
