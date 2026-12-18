@@ -117,6 +117,15 @@ class Spot:
                 number(t["deal"])
         number(self.tree)
 
+    locked = frozenset()          # node locks: (node id, card index tuple, hand column); see is_locked
+
+    def lock_key(self, t, hand, dealt, groups):
+        idx, at = [], 0
+        for m in groups:
+            idx += sorted(dealt[at:at + m])
+            at += m
+        return self.ids[id(t)], tuple(idx), self.col[hand]
+
     def probs(self, t, hand, dealt, groups):
         """strategy at decision t for a hand after these dealt cards; each group of cards dealt together is sorted"""
         a = self.arrays[self.ids[id(t)]]
@@ -266,6 +275,9 @@ class Spot:
         if q == p:
             pr = self.probs(t, states[0][0][p], dealt, groups)
             vals = [self.walk(c, p, states, s2, dealt, groups) for c, s2 in zip(t["children"], kids)]
+            if self.locked and self.lock_key(t, states[0][0][p], dealt, groups) in self.locked:
+                # a locked hand plays its lock in its own best response too
+                return sum(x * v[0] for x, v in zip(pr, vals)), sum(x * v[1] for x, v in zip(pr, vals))
             return sum(x * v[0] for x, v in zip(pr, vals)), max(v[1] for v in vals)
         pr = [self.probs(t, seats[q], dealt, groups) for seats, _ in states]
         ev = br = Fraction(0)

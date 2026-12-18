@@ -237,6 +237,9 @@ class Walk:
             if self.best is not None:
                 arg = np.zeros(b[:, p].shape, dtype=np.int8) if brp is None else np.where(b[:, p] > brp, a, arg).astype(np.int8)
             brp = b[:, p] if brp is None else np.maximum(brp, b[:, p])
+        lm = self.g.lock_mask(n.id, ro.dealt) if getattr(self.g, "locks", None) else None
+        if lm is not None:                          # a locked hand keeps its lock in its own player's best response
+            brp = np.where(lm, mine, brp)
         br[:, p] = brp
         self.loss[n.id] += float(w @ (R[:, p] * (brp - mine)).sum(1))
         if self.best is not None:
