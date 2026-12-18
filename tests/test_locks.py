@@ -21,8 +21,8 @@ def add_locks(rng, doc, arrays, cols):
     sh = list(shapes(doc["tree"]))
     H = len(cols)
     locks, keys = [], set()
-    for _ in range(int(rng.integers(1, 4))):
-        node = int(rng.integers(len(sh)))
+    for node in rng.choice(len(sh), size=min(len(sh), int(rng.integers(1, 4))), replace=False):
+        node = int(node)                                          # distinct nodes: entries never overlap
         d, A = sh[node]
         hands = sorted(int(h) for h in rng.choice(H, size=int(rng.integers(1, H + 1)), replace=False))
         prob = rng.random(A) ** 2
