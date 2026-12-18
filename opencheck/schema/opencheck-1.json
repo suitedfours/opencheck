@@ -133,6 +133,45 @@
   },
   "solver": {
    "type": "object"
+  },
+  "locks": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "required": [
+     "node",
+     "hands",
+     "strategy"
+    ],
+    "properties": {
+     "node": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "hands": {
+      "type": "array",
+      "items": {
+       "type": "integer",
+       "minimum": 0
+      }
+     },
+     "runouts": {
+      "type": "array",
+      "items": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "strategy": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      }
+     }
+    }
+   }
   }
  },
  "definitions": {

@@ -20,7 +20,7 @@ def measure(game, best_response=False, jobs=1, progress=False):
     g = game
     # an exported best response covers every runout, not one per suit class
     from . import walk4
-    if g.k in (2, 3, 4) and not best_response and g.icm is None and walk4.wanted():
+    if g.k in (2, 3, 4) and not best_response and g.icm is None and not g.locks and walk4.wanted():
         w = walk4.Walk4(g, g.symmetry)
     else:
         w = Walk(g, Symmetry.trivial(g.H) if best_response else g.symmetry, keep_best=best_response)
@@ -87,6 +87,9 @@ def measure(game, best_response=False, jobs=1, progress=False):
              worst_nodes=[dict(node=n.id, player=n.player, path=n.path, gain_chips=float(loss[n.id]),
                                gain_pct_pot=float(pct(loss[n.id]))) for n in worst],
              hand_gain=hands)
+    if g.locks:
+        r["locks"] = {"entries": g.lock_entries, "nodes": len(g.locks), "max_dev": g.lock_dev,
+                      "note": "a locked player's gain covers its unlocked hands only"}
     if g.icm is None:
         r["payoffs"] = {"kind": "chips"}
     else:

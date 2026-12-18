@@ -111,6 +111,8 @@ class Game:
             raise FormatError("stacks: one per player")
         self.bb = _num(g.get("bb", 1.0))
         self.sums = bool(doc.get("strategy_sums", False))   # rows are a solver's strategy sums, not normalized
+        self.locks = {}                                     # node locks (_load_locks): none unless the file has some
+        self.lock_dev, self.lock_entries = 0.0, 0
         self.icm = None
         if "icm" in g:                      # tournament payoffs (icm.py): every result is worth its prize equity
             from .icm import ICM, ICMError
@@ -153,7 +155,9 @@ class Game:
             self.symmetry = Symmetry.trivial(self.H)
             return
         self._load_strategy(doc, arrays)
-        self.symmetry = Symmetry.find(self) if self.ndeal else Symmetry.trivial(self.H)
+        self._load_locks(doc.get("locks"))
+        # a lock need not be suit-symmetric: a locked file is walked runout by runout
+        self.symmetry = Symmetry.find(self) if self.ndeal and not self.locks else Symmetry.trivial(self.H)
 
     # ---- tree, rebuilt and checked against the rules ----
     def _build(self, tree):
@@ -330,6 +334,77 @@ class Game:
             if (tot > 0).any():
                 self.sum_dev = max(self.sum_dev, float(np.abs(tot[tot > 0] - 1.0).max()))
         self.strat[n.id] = a
+
+    # ---- node locks ----
+    def _load_locks(self, raw):
+        """locks: [{"node": id, "hands": [index into hands], "runouts": [[cards dealt since the board], ...] (left
+        out: every runout), "strategy": [probability per action]}]. A locked hand must play that strategy in the
+        file (checked here, to 1e-9 per action), and its own player's best response keeps it there: that player's
+        gain covers only its unlocked hands. Every other player's gain is the usual one."""
+        self.locks = {}                                  # node id -> bool mask [52]*depth + [H]
+        self.lock_dev = 0.0
+        self.lock_entries = 0
+        if raw is None:
+            return
+        if not isinstance(raw, list):
+            raise FormatError("locks is a list")
+        nodes = {n.id: n for n in self.decisions()}
+        for j, L in enumerate(raw):
+            if not isinstance(L, dict) or not isinstance(L.get("node"), int) or L["node"] not in nodes:
+                raise FormatError(f"lock {j}: node is a decision node id")
+            n = nodes[L["node"]]
+            hands = L.get("hands")
+            if not isinstance(hands, list) or not hands or not all(isinstance(h, int) and 0 <= h < self.H for h in hands):
+                raise FormatError(f"lock {j}: hands is a list of indices into hands")
+            prob = L.get("strategy")
+            if not isinstance(prob, list) or len(prob) != len(n.acts) or not all(isinstance(x, (int, float)) for x in prob):
+                raise FormatError(f"lock {j}: strategy has one number per action ({len(n.acts)})")
+            prob = np.array(prob, dtype=np.float64)
+            if (prob < 0).any() or not np.isfinite(prob).all() or abs(prob.sum() - 1.0) > 1e-9:
+                raise FormatError(f"lock {j}: strategy is probabilities that add up to 1")
+            if "runouts" in L:
+                rs = L["runouts"]
+                if not isinstance(rs, list) or not rs:
+                    raise FormatError(f"lock {j}: runouts is a list of card lists")
+                try:
+                    dealt = np.array([parse_cards("".join(r)) for r in rs], dtype=np.int64).reshape(len(rs), n.depth)
+                except (ValueError, TypeError):
+                    raise FormatError(f"lock {j}: each runout is {n.depth} card(s) dealt since the board")
+            else:                                        # every runout: every ordered deal of cards off the board
+                import itertools
+                free = [c for c in range(52) if c not in set(int(x) for x in self.board)]
+                dealt = (np.array(list(itertools.permutations(free, n.depth)), dtype=np.int64) if n.depth
+                         else np.zeros((1, 0), dtype=np.int64))
+            if np.isin(dealt, self.board).any() or any(len(set(r.tolist())) != len(r) for r in dealt):
+                raise FormatError(f"lock {j}: a runout repeats a card or one on the board")
+            m = self.locks.get(n.id)
+            if m is None:
+                m = self.locks[n.id] = np.zeros((52,) * n.depth + (self.H,), dtype=bool)
+            hs = np.array(hands, dtype=np.int64)
+            a = self.strat[n.id]
+            hc = self.hc[hs]                              # [h, 2] the locked hands' cards
+            worst = 0.0
+            for r in dealt:
+                m[tuple(r) + (hs,)] = True
+                ok = ~np.isin(hc, r).any(1)               # a hand holding a dealt card never gets here
+                if not ok.any():
+                    continue
+                rows = np.maximum(a[tuple(r)][:, hs[ok]] if n.depth else a[:, hs[ok]], 0.0)   # [A, h]
+                tot = rows.sum(0)
+                if (tot <= 0).any():
+                    raise FormatError(f"lock {j}: a locked hand has no strategy in the file")
+                worst = max(worst, float(np.abs(rows / tot - prob[:, None]).max()))
+            self.lock_dev = max(self.lock_dev, worst)
+            self.lock_entries += 1
+        if self.lock_dev > 1e-9:
+            raise FormatError(f"the strategy breaks its locks: a locked hand is off by {self.lock_dev:.3g}")
+
+    def lock_mask(self, node_id, dealt):
+        """[N, H] bool for the runouts in dealt [N, d], or None when nothing at the node is locked"""
+        m = self.locks.get(node_id)
+        if m is None:
+            return None
+        return m[tuple(dealt.T)] if dealt.shape[1] else m[None]
 
     def decisions(self, n=None):
         n = self.root if n is None else n
