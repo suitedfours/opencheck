@@ -6,10 +6,10 @@ A document with "strategy_shards": "DIR" has, in DIR next to it:
   <card>.npz    for each first dealt card (e.g. Kh.npz): s<node> for every node after it, its array with the first
                 card's axis taken off: [A, H] for a node right after the deal, [52, A, H] one deal later, and so on
 
-float32 or float64. A card with no file is read from one that has: through a suit permutation that keeps the
-board and the hand list, the strategy at card c for hand h is the file's at sigma(c) for sigma(h) (cards dealt
-later are mapped the same way). That's how solvers store one card per suit class; nothing is assumed about the
-strategy, it's only how it was written down.
+float32 or float64. A missing card can borrow a file only through a suit permutation that preserves the
+board, the hand list and every player's range weights exactly. The strategy at card c for hand h is the
+file's at sigma(c) for sigma(h). Later cards use the same permutation. This describes how the strategy
+was stored and makes no assumption about the solver's play.
 
 Every block is checked when it's read (shape, finite, not negative) and its rows' sums count toward the
 reported strategy_sum_dev. Spots read this way are walked without suit shortcuts."""
@@ -48,11 +48,13 @@ class Shards:
                     if sorted(cm[self.g.board]) != board or int(cm[c]) not in self.have:
                         continue
                     hm = hand_map(cm, self.g.hands)
-                    if hm is not None:
+                    # The same hands can have different weights in two off-board suits.
+                    if hm is not None and np.array_equal(self.g.r0[:, hm], self.g.r0):
                         self.maps[c] = (int(cm[c]), cm, hm)
                         break
                 else:
-                    raise ShardError(f"no strategy file for {card_str(c)} and none a suit swap maps it to")
+                    raise ShardError(f"no strategy file for {card_str(c)} and no matching file under a suit swap "
+                                     "that preserves the board, hands and range weights")
         return self.maps[c]
 
     def block(self, node, depth, A, c):

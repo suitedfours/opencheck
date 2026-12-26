@@ -161,8 +161,9 @@ One JSON document:
 - **strategy_shards** (instead of strategy or strategy_file, for strategies too big for memory): a folder next to
   the JSON with `root.npz` (`s<node>` for the nodes before the first deal) and one `<card>.npz` per first dealt
   card, like `Kh.npz`, holding every later node's array with that card's axis taken off (`[actions, hands]` right
-  after it, `[52, actions, hands]` a street later). float32 or float64. A card with no file is read from one a
-  suit swap maps it to, the way solvers store one card per suit class. Files are read as the walk reaches them,
+  after it, `[52, actions, hands]` a street later). float32 or float64. To omit a card, supply a file for a
+  card it maps to by a suit swap that preserves the board, the hand list and every player's exact weight for
+  every hand. Otherwise the checker rejects the missing file. Files are read as the walk reaches them,
   so `--jobs` workers each hold one card's strategies. Write float32 uncompressed (`np.savez`): `--gpu` copies
   those straight to the GPU.
 - **core_tree** and **off_menu_rule** (optional, together): grade a full bet menu from a solver's answer on a

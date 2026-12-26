@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from opencheck.cards import COMBOS, card_str, cards, parse_range
 from opencheck.game import Game, load
 from opencheck.runouts import SUIT_PERMS, hand_map
+from opencheck.shards import ShardError
 from opencheck.tree import build
 
 
@@ -94,11 +95,48 @@ def check(k, board, ranges, menu, seed, symmetric=False):
     return worst, len(keep)
 
 
-w1, _ = check(3, "Kh8h4h2c", ["AA,KQ,JTs,98s", "QQ,AJ,98s,76s", "TT,KJ,76s,A5s"], [[[0.5], [], 1], [[0.75], [], 1]], 1)
-w2, _ = check(2, "Kh8d4c", ["AA,KK,QQ,AK,AQs,JTs,98s", "TT,99,AJ,KQ,QJs,76s"], [[[0.5], [], 1], [[0.66], [], 1], [[], [], 1]], 2)
-w3, n = check(2, "Kh8h4d", ["AA,KK,QQ,AK,AQs,JTs,98s", "TT,99,AJ,KQ,QJs,76s"], [[[0.5], [], 1], [[0.66], [], 1], [[], [], 1]], 3,
-              symmetric=True)
-worst = max(w1, w2, w3)
-assert worst < 1e-12, worst
-print(f"strategy shards, 1 and 3 processes: 3-way turn, heads-up flop, and a two-suit flop from {n} of 49 card files "
-      f"match the arrays in memory to {worst:.1e} of the pot")
+def test_weighted_suits():
+    # On a club flop the spades can borrow diamonds. Hearts have the same
+    # hands but a different frequency for player 0, and player 0 bets there.
+    board = "2c3c4c"
+    doc, arrays, _ = spot(2, board, ["JdTd,JhTh:0.5,JsTs", "AcKc"], [[[], [], 1]] * 3, 0, False)
+    for a in arrays.values():
+        a.fill(0)
+        a[..., 0, :] = 1  # check or fold
+    turn = next(a for a in arrays.values() if a.ndim == 3)
+    hearts = [c for c in range(52) if card_str(c).endswith("h")]
+    turn[hearts, 0, :] = 0
+    turn[hearts, 1, :] = 1
+
+    def gains(keep):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(tmp, doc, arrays, keep)
+            g, _ = load(os.path.join(tmp, "spot.json"))
+            return g.check()["gain_pct_pot"]
+
+    free = [c for c in range(52) if c not in cards(board)]
+    full = gains(free)
+    compact = gains([c for c in free if not card_str(c).endswith("s")])
+    print(f"weighted suits, % pot: compact {compact}, all 49 files {full}")
+    np.testing.assert_allclose(compact, full, rtol=0, atol=1e-12)
+
+    # Even one representable step below the other weights needs its own file.
+    doc["game"]["ranges"][0] = "JdTd,JhTh:0.9999999999999999,JsTs"
+    with np.testing.assert_raises(ShardError):
+        gains([c for c in free if c not in hearts])
+
+
+def test_roundtrips():
+    w1, _ = check(3, "Kh8h4h2c", ["AA,KQ,JTs,98s", "QQ,AJ,98s,76s", "TT,KJ,76s,A5s"], [[[0.5], [], 1], [[0.75], [], 1]], 1)
+    w2, _ = check(2, "Kh8d4c", ["AA,KK,QQ,AK,AQs,JTs,98s", "TT,99,AJ,KQ,QJs,76s"], [[[0.5], [], 1], [[0.66], [], 1], [[], [], 1]], 2)
+    w3, n = check(2, "Kh8h4d", ["AA,KK,QQ,AK,AQs,JTs,98s", "TT,99,AJ,KQ,QJs,76s"], [[[0.5], [], 1], [[0.66], [], 1], [[], [], 1]], 3,
+                  symmetric=True)
+    worst = max(w1, w2, w3)
+    assert worst < 1e-12, worst
+    print(f"strategy shards, 1 and 3 processes: 3-way turn, heads-up flop, and a two-suit flop from {n} of 49 card files "
+          f"match the arrays in memory to {worst:.1e} of the pot")
+
+
+if __name__ == "__main__":
+    test_weighted_suits()
+    test_roundtrips()
