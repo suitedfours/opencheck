@@ -25,7 +25,8 @@ def build(game, menu):
     if len(menu) != streets:
         raise ValueError(f"menu needs {streets} streets")
     pot = float(game["pot"])
-    dead = float(game.get("dead", 0.0))
+    dead = game.get("dead", 0.0)
+    dead = float(sum(dead) if isinstance(dead, (list, tuple)) else dead)
     base = [float(x) for x in game["contrib"]] if "contrib" in game else [(pot - dead) / k] * k
     st = game.get("stacks", game.get("stack"))
     S0 = [float(x) for x in st] if isinstance(st, (list, tuple)) else [float(st)] * k

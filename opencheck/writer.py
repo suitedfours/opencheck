@@ -16,7 +16,9 @@ def doc(name, k, board, pot, stack, ranges, hands, tree, strategy=None, strategy
          "hands": [int(h) for h in hands], "tree": tree}
     if contrib is not None:
         d["game"]["contrib"] = [float(x) for x in contrib]
-    if dead:
+    if isinstance(dead, (list, tuple, np.ndarray)):          # what each player who folded put in
+        d["game"]["dead"] = [float(x) for x in dead]
+    elif dead:
         d["game"]["dead"] = float(dead)
     if solver:
         d["solver"] = solver

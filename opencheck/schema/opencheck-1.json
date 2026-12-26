@@ -50,8 +50,19 @@
      }
     },
     "dead": {
-     "type": "number",
-     "minimum": 0
+     "oneOf": [
+      {
+       "type": "number",
+       "minimum": 0
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "number",
+        "minimum": 0
+       }
+      }
+     ]
     },
     "stack": {
      "type": "number",

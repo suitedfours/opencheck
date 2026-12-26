@@ -18,40 +18,44 @@ EPS = 1e-9
 
 
 def side_pots(total, ins, dead):
-    """[(players who can win it, chips)]: the main pot with the dead money, then a side pot for each higher all-in"""
+    """[(players who can win it, chips)]: the main pot, then a side pot for each higher all-in. dead: chips from players
+    who folded before this. One number: anyone can win all of it, so it's in the main pot. A list, what each of them
+    put in: a player all in for less wins only as much from each of them as he put in himself, like from anyone else"""
+    gone = list(dead) if isinstance(dead, (list, tuple)) else []
+    total = list(total) + gone
     levels = sorted({round(total[q], 9) for q in ins})
     pots, prev = [], 0.0
     for level in levels:
         chips = sum(min(t, level) - min(t, prev) for t in total)
         pots.append((tuple(q for q in ins if total[q] >= level - EPS), chips))
         prev = level
-    pots[0] = (pots[0][0], pots[0][1] + dead)
+    pots[0] = (pots[0][0], pots[0][1] + (0.0 if isinstance(dead, (list, tuple)) else dead))
     pots[-1] = (pots[-1][0], pots[-1][1] + sum(max(0.0, t - prev) for t in total))
     return pots
 
 
-def raked(pots, total, ins, dead, rate, cap):
-    """the pots after pot rake (no flop no drop is the caller's): the house takes rate x (all the chips in less the
-    uncalled ones the top contributor gets back), at most cap (0: no cap); each pot gives up its share of that in
-    proportion to its raked chips (the uncalled chips sit in the last pot and aren't raked)"""
-    if rate <= 0:
+def uncalled(street, active):
+    """(seat, chips) of the last bet nobody called, None when it was called: the highest bet of the street less the next highest one,
+    whoever made that and whether they have folded since. "Uncalled bets, or bet amounts, are not in the pot. For example, a player bets
+    $15, gets raised to $50, and folds. That counts as $30 in the pot, for the $15 bet and called amount" (New Hampshire Lottery, Texas
+    Hold'em version 9, Rake Policy). street: what each seat bet on this street"""
+    order = sorted(range(len(street)), key=lambda q: -street[q])
+    q = order[0]
+    over = street[q] - (street[order[1]] if len(order) > 1 else 0.0)
+    return (q, over) if over > EPS and active[q] else None
+
+
+def raked(pots, back, rate, cap):
+    """the pots after a share of them goes to the house, no flop no drop being the caller's. "An uncalled final bet shall not be considered part of
+    the pot for purposes of calculating the amount of rake", and it is "extracted from a pot and any side pots" (Massachusetts Gaming Commission,
+    Rules of Poker, sections 14(d) and 14(b)(1)). So: rate x all the chips but `back`, the ones nobody called, and at most cap a hand (0: no cap);
+    every pot gives up the same share of its own chips. The ones nobody called are in the last pot, whose only winner they go back to"""
+    whole = [chips - (back if j == len(pots) - 1 else 0.0) for j, (_, chips) in enumerate(pots)]
+    P = sum(whole)
+    if rate <= 0 or P <= 0:
         return pots
-    P = sum(a for _, a in pots)
-    vals = [(float(t), q) for q, t in enumerate(total)] + ([(float(dead), -1)] if dead > 0 else [])
-    vals.sort(key=lambda x: -x[0])
-    top, who = vals[0]
-    second = max(vals[1][0], 0.0) if len(vals) > 1 else 0.0
-    U = top - second if who in ins else 0.0
-    R = rate * (P - U)
-    if cap > 0:
-        R = min(R, cap)
-    if R <= 0 or P - U <= 0:
-        return pots
-    out = []
-    for j, (who_, amt) in enumerate(pots):
-        base = amt - (U if j == len(pots) - 1 else 0.0)
-        out.append((who_, amt - R * base / (P - U)))
-    return out
+    share = min(rate, cap / P) if cap > 0 else rate
+    return [(who, chips - share * w) for (who, chips), w in zip(pots, whole)]
 
 
 class FormatError(Exception):
@@ -96,7 +100,9 @@ class Game:
         self.pot = _num(g["pot"])
         if self.pot <= 0:
             raise FormatError("pot must be more than 0")
-        self.dead = _num(g.get("dead", 0.0))
+        gone = g.get("dead", 0.0)
+        self.deads = [_num(x) for x in gone] if isinstance(gone, list) else None      # what each folded player put in
+        self.dead = _num(gone) if self.deads is None else sum(self.deads)             # all of it
         rk = g.get("rake") or {}
         self.rake = (_num(rk.get("percent", 0.0)) / 100.0, _num(rk.get("cap", 0.0)))   # pot rake: rate, cap (0: none)
         if self.rake[0] < 0 or self.rake[1] < 0 or self.rake[0] >= 1:
@@ -109,6 +115,8 @@ class Game:
         self.stacks = np.array([_num(x) for x in g["stacks"]]) if "stacks" in g else np.full(k, _num(g["stack"]))
         if len(self.stacks) != k:
             raise FormatError("stacks: one per player")
+        if self.deads and max(self.deads) > (self.contrib0 + self.stacks).max() + EPS:
+            raise FormatError("dead: a player who folded put in more than anyone still in can")
         self.bb = _num(g.get("bb", 1.0))
         self.sums = bool(doc.get("strategy_sums", False))   # rows are a solver's strategy sums, not normalized
         self.locks = {}                                     # node locks (_load_locks): none unless the file has some
@@ -165,7 +173,7 @@ class Game:
         preflop = not self.board
         state = dict(active=[True] * k, street=list(self.contrib0) if preflop else [0.0] * k,
                      total=list(self.contrib0), acted=[False] * k, nboard=len(self.board), ndeal=0, groups=(),
-                     first=0, last=-1)
+                     first=0, last=-1, back=0.0)
         return self._node(tree, state, "root")
 
     def _closed(self, s):
@@ -265,6 +273,7 @@ class Game:
                     raise FormatError(f"{path}: a card is dealt after everyone else folded")
                 if s2["nboard"] == 0:
                     s2["first"] = 1 if self.k == 2 else self.k - 2
+                s2["back"] += (uncalled(s2["street"], s2["active"]) or (0, 0.0))[1]
                 s2["street"] = [0.0] * self.k
                 s2["acted"] = [False] * self.k
                 s2["last"] = s2["first"] - 1
@@ -289,9 +298,10 @@ class Game:
         n.kind = "end"
         self.nend += 1
         self.pot_max = max(self.pot_max, sum(s["total"]) + self.dead)
-        pots = side_pots(s["total"], ins, self.dead)
+        dead = self.dead if self.deads is None else self.deads
+        pots = side_pots(s["total"], ins, dead)
         if self.rake[0] > 0 and s["nboard"] >= 3:                  # no flop, no drop
-            pots = raked(pots, s["total"], ins, self.dead, *self.rake)
+            pots = raked(pots, s["back"] + (uncalled(s["street"], s["active"]) or (0, 0.0))[1], *self.rake)
         n.pay = Payout(np.array(s["active"]), np.array(s["total"]), pots)
         return n
 

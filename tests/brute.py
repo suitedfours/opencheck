@@ -83,11 +83,13 @@ class Spot:
         g = doc["game"]
         self.k = k = g["players"]
         self.board = tuple(parse_cards(g["board"]))
-        self.dead = Fraction(g.get("dead", 0.0))
+        gone = g.get("dead", 0.0)                                    # a list: what each player who folded earlier put in
+        self.gone = [Fraction(x) for x in gone] if isinstance(gone, list) else []
+        self.dead = Fraction(0) if self.gone else Fraction(gone or 0)
         rk = g.get("rake") or {}
         self.rate, self.cap = Fraction(rk.get("percent", 0.0)) / 100, Fraction(rk.get("cap", 0.0))
         pot = Fraction(g["pot"])
-        self.c0 = [Fraction(x) for x in g["contrib"]] if "contrib" in g else [(pot - self.dead) / k] * k
+        self.c0 = [Fraction(x) for x in g["contrib"]] if "contrib" in g else [(pot - self.dead - sum(self.gone)) / k] * k
         st = g["stacks"] if "stacks" in g else [g["stack"]] * k
         self.stack = [Fraction(x) for x in st]
         self.ranges = ranges_of(doc)
@@ -100,7 +102,7 @@ class Spot:
             self.others = [Fraction(x) for x in ic.get("others", [])]
             self.payouts = [Fraction(x) for x in ic["payouts"]]
             n = k + len(self.others)
-            self.lam = (sum(self.start0) + sum(self.others) + self.dead) / sum(self.payouts[:n])
+            self.lam = (sum(self.start0) + sum(self.others) + self.dead + sum(self.gone)) / sum(self.payouts[:n])
             e0 = self.equity(tuple(self.start0))
             self.icm = [self.lam * e0[q] for q in range(k)]
         self.col = {h: i for i, h in enumerate(hand_cols)}
@@ -175,10 +177,10 @@ class Spot:
         k = self.k
         live = [q for q in range(k) if not folded[q]]
         net = [-put[q] for q in range(k)]
-        # pot rake once a flop is out: rate x (all chips in less the uncalled top bet), at most cap (0: none)
-        P = sum(put) + self.dead
-        ins = sorted([(put[q], q) for q in range(k)] + [(self.dead, -1)], reverse=True)
-        U = ins[0][0] - max(ins[1][0], 0) if ins[0][1] in live else Fraction(0)
+        # pot rake once a flop is out: rate x (all chips in less the ones nobody called), at most cap (0: none). A player's chips lie on each other in
+        # the order he put them in. One is called when somebody else in the file has as many, or when it was in before the file starts
+        P = sum(put) + self.dead + sum(self.gone)
+        U = sum((max(Fraction(0), put[q] - max([put[r] for r in range(k) if r != q] + [self.c0[q]])) for q in live), Fraction(0))
         R = self.rate * (P - U) if len(board) >= 3 else Fraction(0)
         if self.cap > 0:
             R = min(R, self.cap)
@@ -189,7 +191,7 @@ class Spot:
         levels = sorted(set(put[q] for q in live))
         prev = Fraction(0)
         for i, lv in enumerate(levels):
-            chips = sum(min(x, lv) - min(x, prev) for x in put)
+            chips = sum(min(x, lv) - min(x, prev) for x in list(put) + self.gone)
             if i == 0:
                 chips += self.dead
             if R > 0:

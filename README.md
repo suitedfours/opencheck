@@ -75,7 +75,8 @@ for t in tests/test_*.py; do python3 $t; done
 
 - 2 to 6 players.
 - Spots that start preflop or at the beginning of the flop, turn or river.
-- Dead money, like blinds from players who folded. No rake.
+- Dead money, like blinds from players who folded.
+- A rake: a percentage of the pot, with a cap if there is one, once a flop is out.
 - Side pots: players who are all-in for different amounts.
 - Tournament payoffs (ICM), with up to 12 players at the table. See `icm` below.
 - With 3 or more players, it lists hand combinations explicitly and refuses a spot that needs more than 30
@@ -135,6 +136,8 @@ One JSON document:
   `c d h s`).
 - **pot**: chips in the middle when the spot starts. **contrib**: what each player has put in so far (default:
   an equal share). Preflop, that's the blinds. **dead**: chips from players no longer in the hand.
+  One number goes into the main pot whole. When one of them put in more than a player who is all in, write a list
+  with what each of them put in, and the side pots are cut from it.
 - **stack**, or **stacks** with one per player: chips behind.
 - **ranges**: one per player, in acting order. Player 0 acts first on every street; in a spot that starts
   preflop, player 0 acts first preflop and the small blind (player 1 heads-up, player k-2 with k players) acts
