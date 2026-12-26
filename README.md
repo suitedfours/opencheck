@@ -8,9 +8,9 @@ line, and tells you how much that counter-strategy would win. If no player can g
 strategy is an equilibrium of that betting tree. Gains are measured inside the tree you give it, so compare
 solvers on the same tree.
 
-Suited Fours makes a poker trainer app. We wrote opencheck to check our own solvers, so it shares no code with
-them or with any other solver. The hand evaluator, tree walk and showdown math are written here from the rules
-of poker, in float64.
+We make the Suited Fours app and its poker solver. We wrote opencheck to check our own solvers, so it shares no
+code with them or with any other solver. The hand evaluator, tree walk and showdown math are written here from the
+rules of poker, in float64.
 
 ## Run it
 
@@ -44,7 +44,7 @@ jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQ
 - **+-**: the most rounding can have moved the gain, in chips. It's a worst-case bound; the real error is
   usually far smaller.
 - **max**: the largest gain over players. Quote this one.
-- **mean**: the average gain over players. GTO Wizard calls this "Nash distance".
+- **mean**: the average gain over players.
 - **worst nodes**: the decisions where the counter-strategy gains the most over the file's own play, as % of the
   pot. Each player's gains over all their nodes add up to their gain. Spots with more than one street also get
   a table by street.
@@ -76,7 +76,8 @@ for t in tests/test_*.py; do python3 $t; done
 - 2 to 6 players.
 - Spots that start preflop or at the beginning of the flop, turn or river.
 - Dead money, like blinds from players who folded.
-- A rake: a percentage of the pot, with a cap if there is one, once a flop is out.
+- A rake: a percentage of the pot, with a cap if there is one, once a flop is out. See `rake` below.
+- Node locks: hands that have to play a fixed strategy. See `locks` below.
 - Side pots: players who are all-in for different amounts.
 - Tournament payoffs (ICM), with up to 12 players at the table. See `icm` below.
 - With 3 or more players, it lists hand combinations explicitly and refuses a spot that needs more than 30
@@ -94,8 +95,7 @@ How long it takes, single-threaded:
 
 With `--gpu` (needs CuPy), 2- to 4-player spots are walked a street at a time on the GPU, every runout of a street
 at once. On one L40S, a heads-up flop with 950 hands and 372 decision nodes (7.2 GB of strategy shards) takes
-9.5 s, and a 3-way 3-bet flop with 876 decision nodes takes 6.4 to 8.8 s. Before, the same files took 64.5 s (128
-CPU processes) and 76.6 s.
+9.5 s, and a 3-way 3-bet flop with 876 decision nodes takes 6.4 to 8.8 s.
 
 With `--gpu`, 5- and 6-player streets are worked out from every deal at once, as float64 matrix
 products. On one A100, the 6-player river above with a 2/3-pot bet too (2,917 terminals) takes 3.4 s. The same
@@ -139,6 +139,8 @@ One JSON document:
   One number goes into the main pot whole. When one of them put in more than a player who is all in, write a list
   with what each of them put in, and the side pots are cut from it.
 - **stack**, or **stacks** with one per player: chips behind.
+- **rake** (optional, in `game`): `{"percent": 5, "cap": 3}` takes 5% of the pot, at most 3 chips a hand. Without
+  a cap, or with 0, there's no maximum. Nothing is taken before a flop is out, or from chips nobody called.
 - **ranges**: one per player, in acting order. Player 0 acts first on every street; in a spot that starts
   preflop, player 0 acts first preflop and the small blind (player 1 heads-up, player k-2 with k players) acts
   first after that. Each range is a string like `AA,KK:0.5,AKs,AsKd:0.25`, a dict of hands and classes, or a list
@@ -175,6 +177,12 @@ One JSON document:
   `opencheck/coremenu.py`.
 - **strategy_sums** (optional, `true`): the rows are a solver's strategy sums, not normalized. They're normalized
   here the same way, and the report has no row-sum deviation.
+- **locks** (optional): hands that have to play a fixed strategy, like
+  `[{"node": 0, "hands": [0, 1], "strategy": [0.5, 0.5]}]`. `node` is a decision node's number, `hands` are
+  positions in the `hands` list, and `strategy` has one probability per action. A lock holds on every runout unless
+  `runouts` lists the cards dealt since the board, like `[["Kh"], ["2c"]]`. The file's strategy has to play its own
+  locks, or the checker refuses it. A player's best response keeps that player's locked hands on the lock, so the
+  gain only covers the rest.
 - **icm** (optional): `{"payouts": [50, 30, 20], "others": [41.5, 12]}` makes it a tournament spot. Payouts
   are the prizes for 1st, 2nd and so on. Others are the chips of everyone at the table who isn't in this spot.
   When a hand ends, each player's chips become their expected prize: 1st place goes to each player with
@@ -192,18 +200,6 @@ The checker rebuilds the chips from the action strings and refuses a tree with i
 facing a bet, a bet bigger than the stack, a player acting out of turn or a showdown before the river. It also
 refuses player numbers that don't exist, NaN or infinite values, and spots where no deal is possible. Strategy
 rows that don't add up to 1 are rescaled, and the output says by how much.
-
-## Check a Suited Fours spot
-
-Every solved spot Suited Fours publishes has a page on suitedfours.com that links its solution file. Download it
-and run:
-
-```sh
-python3 -m opencheck <spot>.json
-```
-
-The gains should match the table on the page. To cite a number, give the page's URL and the opencheck commit you
-ran it with.
 
 ## Check another solver
 
