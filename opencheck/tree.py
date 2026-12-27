@@ -44,7 +44,8 @@ def build(game, menu):
                 for _ in range(streets - 1 - si):
                     x = {"deal": x}
                 return x
-            S2 = [max(0.0, S[q] - (put[q] - base[q])) for q in range(k)]
+            S2 = [S[q] - (put[q] - base[q]) for q in range(k)]
+            S2 = [x if x > EPS * max(1.0, S[q]) else 0.0 for q, x in enumerate(S2)]     # 60.6 all in over 6 left 7e-15
             return {"deal": street(si + 1, put, active, S2)}
 
         def make(active, s, acted, to_act, nraise, seen, inc):

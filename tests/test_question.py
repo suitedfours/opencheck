@@ -182,6 +182,13 @@ def test_the_same_hand_written_another_way():
     print("the same hand written another way: 12 times, never refused")
 
 
+def test_all_in_leaves_nothing_behind():
+    # all in for 60.6 with 6 in before leaves a rounding of 7e-15: nobody may act with that
+    dust = {"players": 3, "board": "Qh Jh 5c 8d", "pot": 18, "contrib": [6, 6, 6], "stacks": [90, 60.6, 90], "ranges": ["AA", "KK", "QQ"]}
+    assert game({"format": "opencheck/1", "game": dust, "menu": [[[0.5], [], 1], [[0.75], [], 1]]}).ndec > 50
+    print("all in for 60.6 with 6 in before: nothing left to act with")
+
+
 def test_preflop():
     end = {"end": True}
     board = {"deal": {"deal": {"deal": {"deal": {"deal": end}}}}}
