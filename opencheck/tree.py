@@ -7,6 +7,11 @@ anyone still in can call is capped at what they can call. Short all-ins don't re
 already acted. Player 0 acts first on every street. Chips are street totals (what the player has put in on this
 street after the action).
 
+least=True, which questions are built with (question.py), also keeps to the smallest bet and raise. A raise is at
+least as big as the last bet or raise, a bet is at least the big blind when the game states one, and a smaller size
+becomes that. An all-in for less than a big blind doesn't reopen the betting either. The benchmark sets are older than
+that and frozen: one spot in them has a raise that's too small.
+
 This is the convention the Suited Fours solvers use, written out here so any solver can be handed the same tree.
 """
 import numpy as np
@@ -16,7 +21,7 @@ from .cards import cards
 EPS = 1e-9
 
 
-def build(game, menu):
+def build(game, menu, least=False):
     k = int(game["players"])
     nboard = len(cards(game["board"]))
     if nboard not in (3, 4, 5):
@@ -30,6 +35,7 @@ def build(game, menu):
     base = [float(x) for x in game["contrib"]] if "contrib" in game else [(pot - dead) / k] * k
     st = game.get("stacks", game.get("stack"))
     S0 = [float(x) for x in st] if isinstance(st, (list, tuple)) else [float(st)] * k
+    blind = float(game.get("bb", 0.0)) if least else 0.0
 
     def street(si, base, active, S):
         bets, raises, max_raises = menu[si]
@@ -77,7 +83,8 @@ def build(game, menu):
                 fr = bets if cur == 0 else raises
                 potnow = potst + sum(s)
                 to_call = cur - s[p]
-                sizes = {min(cap, cur + f * (potnow + to_call)) for f in fr} | {cap}
+                low = (cur + inc if cur else blind) if least else 0.0
+                sizes = {min(cap, max(low, cur + f * (potnow + to_call))) for f in fr} | {cap}
                 if nraise == max_raises:
                     sizes = {cap}
                 for t in sorted(sizes):
@@ -91,7 +98,7 @@ def build(game, menu):
                     kids.append(make(active, s3, a3, nxt, nraise + 1, se, inc2))
             return {"player": p, "actions": acts, "children": kids}
 
-        return make(list(active), [0.0] * k, [False] * k, 0, 0, [None] * k, 0.0)
+        return make(list(active), [0.0] * k, [False] * k, 0, 0, [None] * k, blind)
 
     return street(0, base, [True] * k, S0)
 

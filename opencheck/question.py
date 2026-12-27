@@ -106,13 +106,13 @@ class Question(Game):
         if "menu" not in doc:
             return doc["tree"]
         try:
-            tree = build(doc["game"], doc["menu"])
+            tree = build(doc["game"], doc["menu"], least=True)
+            other = "tree" in doc and same(doc["tree"], tree) and same(doc["tree"], build(doc["game"], doc["menu"]))
         except (TypeError, ValueError) as e:
             raise FormatError(f"menu: {e}")
-        other = same(doc["tree"], tree) if "tree" in doc else None
         if other:
             raise FormatError(f"its tree isn't the one its menu makes: {other}")
-        return tree
+        return doc.get("tree", tree)
 
     def differs(self, g):
         """where g, the Game of a file, isn't the hand asked for: a line for each field, [] when it is that hand"""

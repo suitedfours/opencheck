@@ -43,7 +43,7 @@ def change(asked, **game):
 def solved(q, tree=None):
     """a solver's file for a question: it has the question's hand, and every hand plays every action equally often"""
     doc = {name: copy.deepcopy(v) for name, v in q.items() if name not in ("menu", "more_bets")}
-    doc["tree"] = tree or build(doc["game"], q["menu"])
+    doc["tree"] = tree or build(doc["game"], q["menu"], least=True)
     g = Game({name: v for name, v in doc.items() if name != "locks"}, strategies=False)
     return doc, {n.id: np.broadcast_to(1.0 / len(n.acts), (52,) * n.depth + (len(n.acts), g.H)) for n in g.decisions()}
 
@@ -126,7 +126,7 @@ def test_wrong_readings():
 
 
 def test_one_decision_deep_in_the_tree():
-    q, tree = Question(CASH), build(CASH["game"], CASH["menu"])
+    q, tree = Question(CASH), build(CASH["game"], CASH["menu"], least=True)
     size = tree["actions"][1]                                     # half the pot on the turn, called, then the river
     line = [size, "call", "deal", "check"]
     river = tree
@@ -166,7 +166,7 @@ def test_the_same_hand_written_another_way():
                        ("hands the board blocks", change(CASH, ranges=["AA,KK:0.5,Qh2h", "QQ,AhKh", "JJ,AcQc:0.25"]))):
         got = Question(same).differs(file) + Question(CASH).differs(game(same))
         assert got == [], f"{name}: {got}"
-    asked = build(thirds["game"], thirds["menu"])
+    asked = build(thirds["game"], thirds["menu"], least=True)
     assert Question(thirds).differs(game(thirds, rounded(asked, 4))) == []
     assert fields(Question(thirds).differs(game(thirds, rounded(asked, 2)))) == ["tree"]
     half = game(change(CASH, ranges=["AA:0.5,KK:0.25", "QQ,AhKh", "JJ,AcQc:0.25"]))
@@ -187,6 +187,27 @@ def test_all_in_leaves_nothing_behind():
     dust = {"players": 3, "board": "Qh Jh 5c 8d", "pot": 18, "contrib": [6, 6, 6], "stacks": [90, 60.6, 90], "ranges": ["AA", "KK", "QQ"]}
     assert game({"format": "opencheck/1", "game": dust, "menu": [[[0.5], [], 1], [[0.75], [], 1]]}).ndec > 50
     print("all in for 60.6 with 6 in before: nothing left to act with")
+
+
+def test_a_menu_keeps_to_the_least_bet_and_raise():
+    g = {"players": 2, "board": "Qh Jh 5c 8d 2h", "pot": 3, "stack": 60, "bb": 1}
+    root = build(g, [[[0.25, 1], [0.3], 3]], least=True)
+    assert root["actions"] == ["check", "bet 1.0", "bet 3.0", "bet 60.0"]              # a quarter of the pot isn't a bet yet
+    facing = root["children"][2]
+    assert facing["actions"] == ["fold", "call", "raise 6.0", "raise 60.0"]            # 3 + 30% of 9 is 5.7, 6 is the least
+    assert facing["children"][2]["actions"] == ["fold", "call", "raise 10.5", "raise 60.0"]       # 6 + 30% of 15, over 9
+    del g["bb"]
+    assert build(g, [[[0.25, 1], [0.3], 3]], least=True)["actions"] == ["check", "bet 0.75", "bet 3.0", "bet 60.0"]
+    # three checks, then the last player is all in for a quarter of a big blind: who checked may call, not raise
+    short = build({"players": 4, "board": "Qh Jh 5c 8d 2h", "pot": 4, "stacks": [60, 60, 60, 0.25], "bb": 1}, [[[0.5], [0.3], 3]], least=True)
+    for _ in range(3):
+        short = short["children"][0]
+    assert short["actions"] == ["check", "bet 0.25"] and short["children"][1]["actions"] == ["fold", "call"]
+    frozen = bench.skeleton(next(s for s in bench.spots(os.path.join(ROOT, "bench/sets/ours-river-multiway.json")) if s["name"] == "hu-flush"))
+    assert Question(frozen).differs(game(frozen, frozen["tree"])) == []               # a raise to 62 over 35: its tree stays
+    less = {name: v for name, v in frozen.items() if name != "tree"}
+    assert fields(Question(less).differs(game(frozen, frozen["tree"]))) == ["tree"]
+    print("a menu: no bet under the big blind, no raise under the last one")
 
 
 def test_preflop():
@@ -223,7 +244,7 @@ def test_what_the_question_leaves_out():
 
 def test_questions_that_are_none():
     less = {name: v for name, v in CASH.items() if name != "menu"}
-    other = build(CASH["game"], [[[0.75], [0.25], 2], CASH["menu"][1]])
+    other = build(CASH["game"], [[[0.75], [0.4], 2], CASH["menu"][1]], least=True)
     for name, doc in (("a solver's file", dict(solved(CASH)[0], strategy={})),
                       ("a solver's name in it", dict(CASH, solver={"name": "x"})),
                       ("a name it doesn't know", dict(CASH, menus=[])),

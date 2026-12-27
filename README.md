@@ -105,8 +105,9 @@ This one asks for a heads-up river:
 ```
 
 - **menu** has one `[bets, raises, n]` for each street left. Bets are fractions of the pot, raises are fractions of the
-  pot after calling, and all-in is always there. After n bets and raises on a street, the only raise left is all-in.
-  You can write out the **tree** instead, and preflop you have to.
+  pot after calling, and all-in is always there. A raise smaller than the last bet or raise becomes that big, and a bet
+  smaller than the big blind becomes a big blind if the question gives `bb`. After n bets and raises on a street, the
+  only raise left is all-in. You can write out the **tree** instead, and preflop you have to.
 - Every decision of the tree is compared. A size that's missing is refused, and so is one nobody asked for, unless the
   question says `"more_bets": true`.
 - You can leave out the ranges or the bet sizes. The report then says that they're the file's own word. Anything else
