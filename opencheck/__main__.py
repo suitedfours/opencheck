@@ -1,4 +1,4 @@
-"""python -m opencheck FILE [FILE ...] [--json OUT] [--csv OUT] [--best-response OUT.npz] [--exact] [--from ADAPTER]
+"""python -m opencheck FILE [FILE ...] [--question Q.json] [--json OUT] [--csv OUT] [--best-response OUT.npz] [--exact] [--from ADAPTER]
 
 One file: each player's exact best-response gain against the others' strategies in chips, % of the starting pot
 and big blinds, the largest and the mean over players (GTO Wizard's "Nash distance" is the mean), and where the
@@ -12,6 +12,7 @@ from . import __version__
 from .exact import TooBigForExact, exact
 from .game import FormatError, load
 from .measure import NumericError
+from .question import load as load_question
 from .showdown import TooBig
 
 
@@ -43,9 +44,12 @@ def spot_key(doc):
     return hashlib.sha256(json.dumps([doc["game"], doc.get("hands"), doc["tree"]], sort_keys=True).encode()).hexdigest()
 
 
-def run(path, args):
+def run(path, args, question=None):
     t0 = time.perf_counter()
     g, doc = load(path, args.adapter)
+    wrong = question.differs(g) if question else []
+    if wrong:
+        raise FormatError(f"not the hand asked for in {args.question}\n  " + "\n  ".join(wrong))
     r = g.check(best_response=bool(args.best_response), jobs=args.jobs, progress=not args.quiet)
     best = r.pop("_best", None)
     if args.exact and g.icm is not None:
@@ -55,7 +59,9 @@ def run(path, args):
         r["exact_gain_chips"] = [float(b - e) for e, b in zip(EV, BR)]
         r["exact_max_diff_chips"] = max(abs(x - y) for x, y in zip(r["exact_gain_chips"], r["gain_chips"]))
     r.update(file=path, sha256=sha256(path, doc), opencheck=__version__, seconds=round(time.perf_counter() - t0, 3),
-             peak_mb=peak_mb(), name=doc.get("name", path), solver=doc.get("solver"))
+             peak_mb=peak_mb(), name=doc.get("name", path), solver=doc.get("solver"),
+             question={"file": args.question, "sha256": sha256(args.question, {}), "left_out": question.left_out}
+             if question else None)
     sv = doc.get("solver") or {}
     for key in ("claimed_gain_pct_pot", "claimed_mean_pct_pot", "claimed_br"):
         if sv.get(key) is not None:
@@ -74,6 +80,10 @@ def show(g, doc, r):
     print(f"{r['name']}: {g.k} players, board {' '.join(board) if isinstance(board, list) else board}, pot {g.pot:g}, "
           f"{t['decision_nodes']} decision nodes, {g.H} hands" + (f", {t['runouts'][-1]} runouts" if t["runouts"] else "")
           + (f" ({t['suit_symmetries']} suit symmetries)" if t["suit_symmetries"] > 1 else "") + f", {r['seconds']} s")
+    q = r["question"]
+    own = " and ".join({"ranges": "the ranges", "tree": "the bet sizes"}[x] for x in (q or {}).get("left_out", ()))
+    print("  no question given: that this is the right hand is the file's own word (--question)" if q is None else
+          f"  the hand asked for in {q['file']}" + (f", except that {own} are the file's own word" if own else ""))
     print(f"  {'player':>6} {'EV':>12} {'gain chips':>12} {'% pot':>10} {'bb':>10} {'+-':>8}"
           + (f" {'claimed %':>10} {'diff':>9}" if claimed else ""))
     for p in range(g.k):
@@ -123,6 +133,8 @@ def row(r):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="opencheck")
     ap.add_argument("files", nargs="+")
+    ap.add_argument("--question", default="", metavar="Q.json",
+                    help="the hand that was asked for, written by whoever asked: a file with another hand is refused")
     ap.add_argument("--json", default="", help="write the full result here")
     ap.add_argument("--csv", default="", help="write one row per file here")
     ap.add_argument("--best-response", default="", metavar="OUT.npz",
@@ -142,10 +154,16 @@ def main(argv=None):
             sys.exit("--gpu needs CuPy: pip install cupy-cuda12x (or cupy-cuda11x for CUDA 11)")
     if a.best_response and len(a.files) > 1:
         ap.error("--best-response takes one file")
+    question = None
+    if a.question:
+        try:
+            question = load_question(a.question)
+        except (FormatError, OSError, ValueError, RecursionError) as e:
+            sys.exit(f"{a.question}: {e}")
     results, key = [], None
     for path in a.files:
         try:
-            g, doc, r = run(path, a)
+            g, doc, r = run(path, a, question)
         except (FormatError, TooBig, TooBigForExact, NumericError, OSError, ValueError, KeyError, RecursionError) as e:
             sys.exit(f"{path}: {e}")
         k = spot_key(doc)

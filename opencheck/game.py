@@ -87,7 +87,29 @@ class Game:
             raise FormatError("the tree is nested too deeply")
         if problem:
             raise FormatError(problem)
-        g = doc["game"]
+        self._read_spot(doc["game"])
+        self.sums = bool(doc.get("strategy_sums", False))   # rows are a solver's strategy sums, not normalized
+        self.locks = {}                                     # node locks (_load_locks): none unless the file has some
+        self.lock_dev, self.lock_entries, self.lock_list = 0.0, 0, []
+        self._read_ranges(doc["game"]["ranges"])
+        self._read_hands(doc)
+        self._read_tree(doc["tree"])
+        self.doc_rule = doc.get("off_menu_rule")
+        if not strategies:
+            return
+        if "core_tree" in doc:                  # strategies for a core menu's tree, the rest by off_menu_rule
+            from .coremenu import attach
+            attach(self, Game(core_doc(doc), arrays=arrays))
+            self.symmetry = Symmetry.trivial(self.H)
+            return
+        self._load_strategy(doc, arrays)
+        self._load_locks(doc.get("locks"))
+        # a lock need not be suit-symmetric: a locked file is walked runout by runout
+        self.symmetry = Symmetry.find(self) if self.ndeal and not self.locks else Symmetry.trivial(self.H)
+
+    # ---- the hand: what a file and a question (question.py) are both read with ----
+    def _read_spot(self, g):
+        """everything of the game block but the ranges"""
         self.k = k = int(g["players"])
         if not 2 <= k <= 6:
             raise FormatError("2 to 6 players")
@@ -118,9 +140,6 @@ class Game:
         if self.deads and max(self.deads) > (self.contrib0 + self.stacks).max() + EPS:
             raise FormatError("dead: a player who folded put in more than anyone still in can")
         self.bb = _num(g.get("bb", 1.0))
-        self.sums = bool(doc.get("strategy_sums", False))   # rows are a solver's strategy sums, not normalized
-        self.locks = {}                                     # node locks (_load_locks): none unless the file has some
-        self.lock_dev, self.lock_entries = 0.0, 0
         self.icm = None
         if "icm" in g:                      # tournament payoffs (icm.py): every result is worth its prize equity
             from .icm import ICM, ICMError
@@ -129,15 +148,19 @@ class Game:
                                [_num(x) for x in g["icm"]["payouts"]], self.dead)
             except ICMError as e:
                 raise FormatError(str(e))
-        if len(g["ranges"]) != k:
+
+    def _read_ranges(self, ranges):
+        if len(ranges) != self.k:
             raise FormatError("one range per player")
         try:
-            self.r0full = np.stack([parse_range(r) for r in g["ranges"]])      # [k, 1326]
+            self.r0full = np.stack([parse_range(r) for r in ranges])      # [k, 1326]
         except ValueError as e:
             raise FormatError(f"ranges: {e}")
         on = set(self.board)
         live = np.array([a not in on and b not in on for a, b in COMBOS])
         self.r0full = self.r0full * live
+
+    def _read_hands(self, doc):
         if "hands" in doc:
             self.hands = np.array([int(h) for h in doc["hands"]], dtype=np.int64)
             if len(set(self.hands.tolist())) != len(self.hands):
@@ -151,21 +174,11 @@ class Game:
         self.hl = HandList(self.hands)
         self.r0 = self.r0full[:, self.hands]
         self.hc = COMBOS[self.hands]
+
+    def _read_tree(self, tree):
         self.ndec = self.nend = self.ndeal = 0
         self.pot_max = self.pot
-        self.root = self._build(doc["tree"])
-        self.doc_rule = doc.get("off_menu_rule")
-        if not strategies:
-            return
-        if "core_tree" in doc:                  # strategies for a core menu's tree, the rest by off_menu_rule
-            from .coremenu import attach
-            attach(self, Game(core_doc(doc), arrays=arrays))
-            self.symmetry = Symmetry.trivial(self.H)
-            return
-        self._load_strategy(doc, arrays)
-        self._load_locks(doc.get("locks"))
-        # a lock need not be suit-symmetric: a locked file is walked runout by runout
-        self.symmetry = Symmetry.find(self) if self.ndeal and not self.locks else Symmetry.trivial(self.H)
+        self.root = self._build(tree)
 
     # ---- tree, rebuilt and checked against the rules ----
     def _build(self, tree):
@@ -358,6 +371,7 @@ class Game:
             return
         if not isinstance(raw, list):
             raise FormatError("locks is a list")
+        self.lock_list = raw
         nodes = {n.id: n for n in self.decisions()}
         for j, L in enumerate(raw):
             if not isinstance(L, dict) or not isinstance(L.get("node"), int) or L["node"] not in nodes:

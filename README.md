@@ -8,6 +8,9 @@ line, and tells you how much that counter-strategy would win. If no player can g
 strategy is an equilibrium of that betting tree. Gains are measured inside the tree you give it, so compare
 solvers on the same tree.
 
+A small gain proves that a hand was solved well. That it was the right hand, opencheck can only tell when you give it
+[the question](#was-it-the-right-hand) too.
+
 We make the Suited Fours app and its poker solver. We wrote opencheck to check our own solvers, so it shares no
 code with them or with any other solver. The hand evaluator, tree walk and showdown math are written here from the
 rules of poker, in float64.
@@ -28,6 +31,7 @@ gain:
 
 ```
 jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQc2h, pot 8, 108 decision nodes, 353 hands, 0.27 s
+  no question given: that this is the right hand is the file's own word (--question)
   player           EV   gain chips      % pot         bb       +-
        0    -6.552681    26.221643  327.77053  26.221643    5e-09
        1     1.179963    27.808265  347.60331  27.808265    5e-09
@@ -52,6 +56,7 @@ jj8-river, every hand plays every action equally often: 3 players, board JhJc8dQ
 
 More options:
 
+- `--question question.json` refuses a file with another hand in it. See the next section.
 - `--json out.json` saves everything: the numbers above, the gain at every node, by street and per hand, the
   tree size, runouts walked, run time, peak memory, the opencheck version and the input file's SHA-256.
 - Several files of the same spot, for example one solver at 100, 200 and 400 iterations, or two solvers:
@@ -63,13 +68,50 @@ More options:
 
 The tests check the hand evaluator against every 5-card hand, the showdown math and a preflop all-in against brute
 force, the float64 result against exact fractions, the suit shortcuts against walking every runout, and that bad
-files are refused. `tests/brute.py` is a second best-response calculator that shares nothing with the package (its
+files are refused. `tests/test_question.py` gets every field wrong once, in the question and in the file. `tests/brute.py` is a second best-response calculator that shares nothing with the package (its
 own hand ranking, chip counting, side pots and chance weights, in exact fractions); `tests/test_brute.py` runs both
 on random small spots with 2 to 6 players, random betting trees, all-ins, side pots and suit-symmetric boards:
 
 ```sh
 for t in tests/test_*.py; do python3 $t; done
 ```
+
+## Was it the right hand?
+
+opencheck reads the hand from the file, and the solver wrote the file. A solver that gets one card or one stack wrong
+solves another hand, solves it well, and its gain is small. The question catches that:
+
+```sh
+python3 -m opencheck.bench bench/sets/gtow-3w-jj8.json jj8-river question.json     # a question from the benchmark sets
+python3 -m opencheck examples/uniform-jj8-river.json --question question.json
+```
+
+A question is a file without a strategy, written by whoever asked and never by the solver. When the file has another
+hand in it, there's no number, and every field that differs is named:
+
+```
+answer.json: not the hand asked for in question.json
+  board: asked for Jh Jc 8d Qc 2h, the file has Jh Jc 8d Qc 2d
+```
+
+This one asks for a heads-up river:
+
+```json
+{
+  "format": "opencheck/1",
+  "game": {"players": 2, "board": "Qh Jh 5c 8d 2h", "pot": 9, "stack": 20, "ranges": ["AA,KK:0.5", "QQ,JTs"]},
+  "menu": [[[0.5, 1], [1], 2]]
+}
+```
+
+- **menu** has one `[bets, raises, n]` for each street left. Bets are fractions of the pot, raises are fractions of the
+  pot after calling, and all-in is always there. After n bets and raises on a street, the only raise left is all-in.
+  You can write out the **tree** instead, and preflop you have to.
+- Every decision of the tree is compared. A size that's missing is refused, and so is one nobody asked for, unless the
+  question says `"more_bets": true`.
+- You can leave out the ranges or the bet sizes. The report then says that they're the file's own word. Anything else
+  you leave out means what it means in a file: no rake, no prizes, no locks, equal shares in the pot.
+- Bet sizes and range weights only have to agree to about four decimals, because many solvers round them.
 
 ## What it handles
 

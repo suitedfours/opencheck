@@ -11,7 +11,8 @@ A written spot is an opencheck/1 document without the strategy: a solver fills i
 import argparse, csv, json, time
 
 from .adapters import get
-from .game import Game
+from .game import FormatError, Game
+from .question import Question
 from .tree import build, count
 
 
@@ -33,7 +34,11 @@ def run(path, solver, names=None, out_csv="", out_json=""):
         t0 = time.perf_counter()
         doc, arrays = adapter.solve(skeleton(s))
         t1 = time.perf_counter()
-        r = Game(doc, arrays=arrays).check()
+        g = Game(doc, arrays=arrays)
+        wrong = Question(skeleton(s)).differs(g)
+        if wrong:
+            raise FormatError(f"{s['name']}: {solver} answered another hand\n  " + "\n  ".join(wrong))
+        r = g.check()
         rows.append({"spot": s["name"], "players": r["players"], "decision_nodes": r["decision_nodes"],
                      "hands": r["hands"], "max_pct_pot": r["max_pct_pot"], "mean_pct_pot": r["mean_pct_pot"],
                      "solve_seconds": round(t1 - t0, 3), "check_seconds": round(time.perf_counter() - t1, 3)})
