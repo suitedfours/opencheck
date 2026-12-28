@@ -80,3 +80,13 @@ got = got[0] if isinstance(got, list) else got
 gap = max(abs(x - y) for key in ("ev", "br", "gain_chips") for x, y in zip(want[key], got[key])) / game["pot"]
 assert gap < 1e-12, gap
 print(f"gpu: a 4-way turn with --gpu --jobs 3 matches numpy to {gap:.1e} of the pot")
+
+# the same on a GPU with 64 KB of shared memory for a thread block, whatever this one has
+from opencheck import fourk
+fourk._K["room"] = 65536
+four.use_gpu()
+got = Game(doc, arrays=arrays).check()
+four.xp = np
+gap = max(abs(x - y) for key in ("ev", "br", "gain_chips") for x, y in zip(want[key], got[key])) / game["pot"]
+assert "said" in fourk._K and gap < 1e-12, gap
+print(f"gpu: the same turn the way a small GPU takes it matches numpy to {gap:.1e} of the pot")

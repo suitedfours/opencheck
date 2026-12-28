@@ -25,6 +25,7 @@ from math import comb
 
 import numpy as np
 
+from .four import free
 from .showdown import Payout
 from .walk import Walk, strategy_rows
 
@@ -283,11 +284,9 @@ class Walk4(Walk):
         t0 = _clock()
         ends = [(i, st.nodes[i].pay) for i in st.ends]
         charged = [(i, n.player) for lv in st.levels for i, n, c in zip(lv.D, lv.nodes, lv.charged) if c]
-        if xp is not np and ((FOURK and k == 4) or (THREEK and k == 3)):
-            if k == 4:
-                from . import fourk
-            else:
-                from . import threek as fourk
+        from . import fourk, threek
+        if xp is not np and ((FOURK and k == 4 and fourk.fits(52 - ro.ncards, g.H)) or (THREEK and k == 3)):
+            kernel = fourk if k == 4 else threek
             # W_p(n) is the sum p's sweep reaches at a showdown right below n once every hand is in: read it there
             wat, rest = {}, []
             for i, p in charged:
@@ -297,8 +296,8 @@ class Walk4(Walk):
                     rest.append((i, p))
                 else:
                     wat[kid, p] = int(i)
-            fourk.ends(ro, Rn, EV, ends, self.hero, Wn, wat)
-            fourk.weights(ro, Rn, Wn, rest, self.hero)
+            kernel.ends(ro, Rn, EV, ends, self.hero, Wn, wat)
+            kernel.weights(ro, Rn, Wn, rest, self.hero)
         else:
             hero = self.hero[None] & ro.live[:, None, :]                   # [N, k, H]
             eye = np.eye(k, dtype=bool)
@@ -307,7 +306,7 @@ class Walk4(Walk):
             pays += [Payout(eye[p], np.zeros(k), [((p,), 1.0)]) for _, p in charged]
             act = np.array([np.asarray(pay.active, bool) for pay in pays]).reshape(-1, k) & hero.any((0, 2))
             hd = xp.asarray(hero)
-            step = max(1, END_BYTES // max(1, Rn[0].nbytes))
+            step = max(1, (END_BYTES if xp is np else min(END_BYTES, free() // 16)) // max(1, Rn[0].nbytes))
             for lo in range(0, len(idx), step):
                 hi = min(len(idx), lo + step)
                 vals = _end_values(ro, Rn, idx[lo:hi], pays[lo:hi], act[lo:hi], hero)
@@ -442,10 +441,10 @@ def _end_values(ro, Rn, idx, pays, act, hero):
 
 
 FLAT_ROWS = 2 ** 14         # 3 players: rows (node x runout) of disjoint-pair sums worked out at once
-END_BYTES = 2 ** 30         # bytes of heads-up terminal reaches whose values are worked out at once
+END_BYTES = 2 ** 30         # bytes of terminal reaches whose values are worked out at once, on a GPU at most 1/16 of what's free
 STREET_BYTES_GPU = 2 ** 34   # the same on the GPU, at most a quarter of its free memory
 LEVEL_NODES = 128           # decision nodes of one level whose values are combined at once
-FOURK = True                # on the GPU: terminal values from opencheck.fourk's kernel (else four.values4)
+FOURK = True                # on the GPU: terminal values from opencheck.fourk's kernel where it fits (else four.values4)
 THREEK = True               # on the GPU, 3 players: from opencheck.threek's kernel (else showdown.values3_many)
 STREET_BYTES = 2 ** 31      # reaches and values of one group of a street's roots (three arrays of nodes x rows)
 

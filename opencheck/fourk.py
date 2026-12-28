@@ -15,9 +15,12 @@ four.py's in float64, with three changes in the order of work that don't change 
 A problem can also ask for its hero's sum once every hand is in, with no threshold: walk4 takes W_p at the decision
 node right above a showdown that way instead of from a problem of its own.
 """
+import sys
+
 import numpy as np
 
 from .four import G2
+from .showdown import TooBig
 
 _SRC = r'''
 #define MAXC 52
@@ -360,6 +363,27 @@ def _smem(C, H):
     return 8 * (3 * (C * (C - 1) // 2) + 2 * C * C + 11 * 52 + 4 * 64 + 2) + 4 * 2 * 64 + 64 + 29 * H
 
 
+def room():
+    """the most shared memory one thread block can have on this GPU: 64 KB on a T4, 99 on a 4090, 163 on an A100"""
+    if "room" not in _K:
+        import cupy
+        card = cupy.cuda.runtime.getDeviceProperties(0)
+        _K["room"] = max(card["sharedMemPerBlock"], card["sharedMemPerBlockOptin"])
+    return _K["room"]
+
+
+def fits(C, H):
+    """whether this GPU can run the kernel for H hands with C cards still live. When it can't, walk4 has four.values4 do
+    the same sums on the GPU in many small steps: the same numbers, later. That's said once"""
+    if _smem(C, H) <= room():
+        return True
+    if "said" not in _K:
+        _K["said"] = True
+        print(f"this GPU has {room() // 1024} KB of shared memory for a thread block and the fast 4-player kernel needs "
+              f"{-(-_smem(C, H) // 1024)} KB here: the showdowns take the slower way on it, with the same numbers", file=sys.stderr)
+    return False
+
+
 def _kernel(C):
     import cupy
     if "k" not in _K:
@@ -367,7 +391,7 @@ def _kernel(C):
         lph = os.environ.get("OPENCHECK_LPH", "8")
         extra = tuple(os.environ.get("OPENCHECK_KFLAGS", "").split())          # profiling switches
         k = cupy.RawModule(code=_SRC, options=("-std=c++17", f"-DLPH={lph}") + extra).get_function("sweep4")
-        k.max_dynamic_shared_size_bytes = cupy.cuda.runtime.getDeviceProperties(0)["sharedMemPerBlockOptin"]
+        k.max_dynamic_shared_size_bytes = room()
         _K["k"] = k
     return _K["k"]
 
@@ -466,6 +490,8 @@ def launch(ro, R, out, probs, hero_r0, players_out, out2=None, ends_w=None):
     if not probs:
         return
     H = ro.hl.n
+    if not fits(52 - ro.ncards, H):
+        raise TooBig(f"the 4-player kernel with {H} hands on this GPU")
     rw = rows(ro, levels=any(pr[3] > 0 for pr in probs))
     pi, poff, lam = plan(ro, probs, players_out, ends_w)
     k, smem = _kernel(rw.C), _smem(rw.C, H)

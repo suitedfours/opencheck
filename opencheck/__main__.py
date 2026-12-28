@@ -166,6 +166,10 @@ def main(argv=None):
             g, doc, r = run(path, a, question)
         except (FormatError, TooBig, TooBigForExact, NumericError, OSError, ValueError, KeyError, RecursionError) as e:
             sys.exit(f"{path}: {e}")
+        except Exception as e:
+            if not (a.gpu and type(e).__module__.startswith("cupy")):
+                raise
+            sys.exit(f"{path}: the GPU stopped ({type(e).__name__}: {e})\n  Without --gpu opencheck runs on the processor.")
         k = spot_key(doc)
         if key not in (None, k):
             sys.exit(f"{path} is a different spot from {a.files[0]} (game, hands or tree differ)")

@@ -56,6 +56,9 @@ def main():
     except Exception:
         print("fourk: skipped (no CuPy or no GPU)")
         return
+    if not fourk.fits(47, 200):
+        print("fourk: skipped, this GPU is too small for the kernel. What opencheck does there is in test_gpu.py")
+        return
     rng = np.random.default_rng(7)
     worst = 0.0
     for nboard in (5, 4, 3):

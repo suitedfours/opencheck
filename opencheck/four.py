@@ -35,6 +35,11 @@ def use_gpu():
     xp, BATCH = cupy, 2 ** 16
 
 
+def free():
+    """bytes this GPU can still give: what nobody holds, and what CuPy holds for reuse"""
+    return xp.cuda.Device().mem_info[0] + xp.get_default_memory_pool().free_bytes()
+
+
 def host(a):
     return a.get() if hasattr(a, "get") else a
 
@@ -193,7 +198,13 @@ class Levels:
 
 
 BATCH = 2 ** 11                             # problem-board pairs swept at once (each holds six 52 x 52 matrices)
+MATRICES = 10                               # 52 x 52 matrices a pair takes at its peak: the six, and what it takes to make them
 READS = 2 ** 19                             # heroes read at once (each read keeps ~30 52-long vectors)
+
+
+def batch():
+    """BATCH, and on a GPU no more than half of the free memory holds: 8 GB cards sweep the same pairs in more turns"""
+    return BATCH if xp is np else max(1, min(BATCH, free() // 2 // (MATRICES * 52 * 52 * 8)))
 
 
 def values4(levels, hc, Rs, pays, heroes):
@@ -219,7 +230,7 @@ def values4(levels, hc, Rs, pays, heroes):
     dR = [xp.asarray(R) for R in Rs]
     dhc = xp.asarray(hc)
     outs = [xp.zeros((n, 4, H)) for _ in Rs]
-    per = max(1, BATCH // n) if xp is not np else max(1, min(BATCH // n, READS // (n * H)))
+    per = max(1, batch() // n) if xp is not np else max(1, min(BATCH // n, READS // (n * H)))
     for lo in range(0, len(flat), per):                 # no pot contested: one read of every hero, no sweep
         part = flat[lo:lo + per]
         st = State(*[xp.concatenate([card_matrix(dR[t][:, qq[j]], dhc) for t, p, qq, tt, lam in part]) for j in range(3)])
@@ -231,7 +242,7 @@ def values4(levels, hc, Rs, pays, heroes):
             v = st.read(xp.repeat(xp.arange(m), H), xp.tile(dhc[:, 0], m), xp.tile(dhc[:, 1], m)).reshape(len(part), n, H)
         for k, (t, p, qq, tt, lam) in enumerate(part):
             outs[t][:, p] += lam * v[k]
-    per = max(1, BATCH // n)
+    per = max(1, batch() // n)
     for nt, probs in swept.items():
         if not probs:
             continue

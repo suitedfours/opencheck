@@ -8,8 +8,8 @@ line, and tells you how much that counter-strategy would win. If no player can g
 strategy is an equilibrium of that betting tree. Gains are measured inside the tree you give it, so compare
 solvers on the same tree.
 
-A small gain proves that a hand was solved well. That it was the right hand, opencheck can only tell when you give it
-[the question](#was-it-the-right-hand) too.
+A small gain proves that a hand was solved well. Without [the question](#was-it-the-right-hand), opencheck can't know
+whether it was the right hand.
 
 We make the Suited Fours app and its poker solver. We wrote opencheck to check our own solvers, so it shares no
 code with them or with any other solver. The hand evaluator, tree walk and showdown math are written here from the
@@ -139,6 +139,11 @@ How long it takes, single-threaded:
 With `--gpu` (needs CuPy), 2- to 4-player spots are walked a street at a time on the GPU, every runout of a street
 at once. On one L40S, a heads-up flop with 950 hands and 372 decision nodes (7.2 GB of strategy shards) takes
 9.5 s, and a 3-way 3-bet flop with 876 decision nodes takes 6.4 to 8.8 s.
+
+The fast 4-player code doesn't fit every GPU. It needs up to 74 KB of shared memory for a thread block and 29 bytes
+more for each hand. A T4 has 64 KB, an L4 or an RTX 4090 has 99. Where it doesn't fit, opencheck says so and takes a
+slower way on the same GPU, with the same numbers. That way, a 4-player turn with 205 hands and 536 decision nodes
+takes 12 s on a T4.
 
 With `--gpu`, 5- and 6-player streets are worked out from every deal at once, as float64 matrix
 products. On one A100, the 6-player river above with a 2/3-pot bet too (2,917 terminals) takes 3.4 s. The same
